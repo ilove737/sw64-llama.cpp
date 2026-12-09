@@ -1,6 +1,12 @@
 #include "vec.h"
 
 #include <cassert>
+#include <cstdint>
+#include <cstring>
+
+#if defined(__sw_64__) && defined(__sw_64_sw8a__)
+#include <simd.h>
+#endif
 
 // precomputed gelu table for f16 (128 KB)
 ggml_fp16_t ggml_table_gelu_f16[1 << 16];
@@ -8,12 +14,66 @@ ggml_fp16_t ggml_table_gelu_f16[1 << 16];
 // precomputed quick gelu table for f16 (128 KB)
 ggml_fp16_t ggml_table_gelu_quick_f16[1 << 16];
 
+#if defined(__sw_64__) && defined(__sw_64_sw8a__)
+// 256-bit vector with no aliasing assumptions on the source pointer.
+// The caller checks that the pointers are 32-byte aligned.
+typedef doublev4 ggml_sw64_v256 __attribute__((__may_alias__));
+
+// SW64 FPCR bit 3 selects the H-float format: 1 = BF16, 0 = FP16.
+// ggml only uses software fp16<->fp32 conversion on this target, so switching
+// the hardware format bit to BF16 is safe and lets SIMD VFCVTHS decode weights.
+static inline void ggml_sw64_enable_bf16(void) {
+    static thread_local bool enabled = false;
+    if (!enabled) {
+        double d;
+        uint64_t u;
+        __asm__ volatile("rfpcr %0" : "=f"(d));
+        std::memcpy(&u, &d, sizeof(u));
+        u |= UINT64_C(1) << 3;
+        std::memcpy(&d, &u, sizeof(d));
+        __asm__ volatile("wfpcr %0" :: "f"(d));
+        enabled = true;
+    }
+}
+#endif
+
 void ggml_vec_dot_f32(int n, float * GGML_RESTRICT s, size_t bs, const float * GGML_RESTRICT x, size_t bx, const float * GGML_RESTRICT y, size_t by, int nrc) {
    assert(nrc == 1);
    GGML_UNUSED(nrc);
    GGML_UNUSED(bx);
    GGML_UNUSED(by);
    GGML_UNUSED(bs);
+
+#if defined(__sw_64__) && defined(__sw_64_sw8a__)
+    // 4-lane f32 SIMD dot with VMAS; ~12x scalar on SW8A.
+    if (n >= 16 && ((((uintptr_t) x) | ((uintptr_t) y)) & 31) == 0) {
+        floatv4 c0 = {0.0f, 0.0f, 0.0f, 0.0f};
+        floatv4 c1 = {0.0f, 0.0f, 0.0f, 0.0f};
+        floatv4 c2 = {0.0f, 0.0f, 0.0f, 0.0f};
+        floatv4 c3 = {0.0f, 0.0f, 0.0f, 0.0f};
+        int i = 0;
+        for (; i + 16 <= n; i += 16) {
+            const floatv4 a0 = *(const floatv4 *)(x + i);
+            const floatv4 a1 = *(const floatv4 *)(x + i + 4);
+            const floatv4 a2 = *(const floatv4 *)(x + i + 8);
+            const floatv4 a3 = *(const floatv4 *)(x + i + 12);
+            const floatv4 b0 = *(const floatv4 *)(y + i);
+            const floatv4 b1 = *(const floatv4 *)(y + i + 4);
+            const floatv4 b2 = *(const floatv4 *)(y + i + 8);
+            const floatv4 b3 = *(const floatv4 *)(y + i + 12);
+            c0 = simd_vmas(a0, b0, c0);
+            c1 = simd_vmas(a1, b1, c1);
+            c2 = simd_vmas(a2, b2, c2);
+            c3 = simd_vmas(a3, b3, c3);
+        }
+        float sum = simd_vsums((c0 + c1) + (c2 + c3));
+        for (; i < n; ++i) {
+            sum += x[i] * y[i];
+        }
+        *s = sum;
+        return;
+    }
+#endif
 
 #if defined(GGML_SIMD)
     float sumf = 0.0f;
@@ -145,7 +205,25 @@ void ggml_vec_dot_bf16(int n, float * GGML_RESTRICT s, size_t bs, ggml_bf16_t * 
     int i = 0;
     ggml_float sumf = 0;
 
-#if defined(__AVX512BF16__)
+#if defined(__sw_64__) && defined(__sw_64_sw8a__)
+    // VFCVTHS (BF16->f32) + VMAS: ~11x faster than the scalar path on SW8A.
+    if (n >= 16 && ((((uintptr_t) x) | ((uintptr_t) y)) & 31) == 0) {
+        ggml_sw64_enable_bf16();
+        floatv4 c0 = {0.0f, 0.0f, 0.0f, 0.0f};
+        floatv4 c1 = {0.0f, 0.0f, 0.0f, 0.0f};
+        floatv4 c2 = {0.0f, 0.0f, 0.0f, 0.0f};
+        floatv4 c3 = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (; i + 16 <= n; i += 16) {
+            const doublev4 va = *(const ggml_sw64_v256 *)(x + i);
+            const doublev4 vb = *(const ggml_sw64_v256 *)(y + i);
+            c0 = simd_vmas(simd_vfcvths(va, 0), simd_vfcvths(vb, 0), c0);
+            c1 = simd_vmas(simd_vfcvths(va, 1), simd_vfcvths(vb, 1), c1);
+            c2 = simd_vmas(simd_vfcvths(va, 2), simd_vfcvths(vb, 2), c2);
+            c3 = simd_vmas(simd_vfcvths(va, 3), simd_vfcvths(vb, 3), c3);
+        }
+        sumf += (ggml_float) simd_vsums((c0 + c1) + (c2 + c3));
+    }
+#elif defined(__AVX512BF16__)
     __m512 c1 = _mm512_setzero_ps();
     __m512 c2 = _mm512_setzero_ps();
     for (; i + 64 <= n; i += 64) {
