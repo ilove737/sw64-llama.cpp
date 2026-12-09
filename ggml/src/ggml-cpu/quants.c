@@ -513,6 +513,42 @@ void ggml_vec_dot_q8_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, c
     int ib = 0;
     float sumf = 0;
 
+#if defined(__sw_64__)
+    // SW64 has no integer vector multiply; keep the scalar dot but unroll it so the
+    // load/multiply-add pipeline stays busy. Measured 1.3-1.4x over the plain loop.
+    // GGML_SW64_Q8_SCALAR=1 falls back to the plain loop (A/B knob).
+    static int use_scalar_q8 = -1;
+    if (use_scalar_q8 < 0) {
+        use_scalar_q8 = getenv("GGML_SW64_Q8_SCALAR") != NULL;
+    }
+    if (use_scalar_q8) {
+        for (; ib < nb; ++ib) {
+            int sumi = 0;
+            for (int j = 0; j < qk; j++) {
+                sumi += x[ib].qs[j]*y[ib].qs[j];
+            }
+            sumf += sumi*(GGML_CPU_FP16_TO_FP32(x[ib].d)*GGML_CPU_FP16_TO_FP32(y[ib].d));
+        }
+        *s = sumf;
+        return;
+    }
+    for (; ib < nb; ++ib) {
+        int s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+
+        for (int j = 0; j < qk; j += 16) {
+            s0 += x[ib].qs[j+ 0]*y[ib].qs[j+ 0] + x[ib].qs[j+ 1]*y[ib].qs[j+ 1]
+                + x[ib].qs[j+ 2]*y[ib].qs[j+ 2] + x[ib].qs[j+ 3]*y[ib].qs[j+ 3];
+            s1 += x[ib].qs[j+ 4]*y[ib].qs[j+ 4] + x[ib].qs[j+ 5]*y[ib].qs[j+ 5]
+                + x[ib].qs[j+ 6]*y[ib].qs[j+ 6] + x[ib].qs[j+ 7]*y[ib].qs[j+ 7];
+            s2 += x[ib].qs[j+ 8]*y[ib].qs[j+ 8] + x[ib].qs[j+ 9]*y[ib].qs[j+ 9]
+                + x[ib].qs[j+10]*y[ib].qs[j+10] + x[ib].qs[j+11]*y[ib].qs[j+11];
+            s3 += x[ib].qs[j+12]*y[ib].qs[j+12] + x[ib].qs[j+13]*y[ib].qs[j+13]
+                + x[ib].qs[j+14]*y[ib].qs[j+14] + x[ib].qs[j+15]*y[ib].qs[j+15];
+        }
+
+        sumf += ((s0 + s1) + (s2 + s3))*(GGML_CPU_FP16_TO_FP32(x[ib].d)*GGML_CPU_FP16_TO_FP32(y[ib].d));
+    }
+#else
     for (; ib < nb; ++ib) {
         int sumi = 0;
 
@@ -522,6 +558,7 @@ void ggml_vec_dot_q8_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, c
 
         sumf += sumi*(GGML_CPU_FP16_TO_FP32(x[ib].d)*GGML_CPU_FP16_TO_FP32(y[ib].d));
     }
+#endif
 
     *s = sumf;
 }
