@@ -1,5 +1,10 @@
 # llama.cpp
 
+> **SW64 fork:** the `sw64` branch adds Sunway SW64 (SW8A) SIMD acceleration and
+> platform fixes on top of upstream v1.1.1. See
+> [README-sws64.md](README-sws64.md) for the patch list, build instructions and
+> benchmark results.
+
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
 
 <div align="center">
