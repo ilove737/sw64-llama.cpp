@@ -1084,6 +1084,7 @@ public:
 
     // memory buffers used to evaluate the model
     std::unique_ptr<uint8_t[]> buf_compute_meta;
+    uint8_t * buf_compute_meta_aligned = nullptr;
     size_t buf_compute_meta_size = 0;
 
     ggml_cgraph * gf;

@@ -1281,7 +1281,9 @@ static const char * GGML_GLU_OP_NAME[GGML_GLU_OP_COUNT] = {
 static_assert(GGML_GLU_OP_COUNT == 7, "GGML_GLU_OP_COUNT != 7");
 
 static_assert(sizeof(struct ggml_object)%GGML_MEM_ALIGN == 0, "ggml_object size must be a multiple of GGML_MEM_ALIGN");
-static_assert(sizeof(struct ggml_tensor)%GGML_MEM_ALIGN == 0, "ggml_tensor size must be a multiple of GGML_MEM_ALIGN");
+// ggml_new_object() pads every object to GGML_MEM_ALIGN, so the tensor struct itself
+// only needs natural 16-byte alignment even when GGML_MEM_ALIGN is raised to 32.
+static_assert(sizeof(struct ggml_tensor)%(GGML_MEM_ALIGN > 16 ? 16 : GGML_MEM_ALIGN) == 0, "ggml_tensor size must be a multiple of GGML_MEM_ALIGN or 16");
 
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1857,7 +1859,7 @@ static struct ggml_tensor * ggml_new_tensor_impl(
         /*.src          =*/ { NULL },
         /*.view_src     =*/ view_src,
         /*.view_offs    =*/ view_offs,
-        /*.data         =*/ obj_alloc_size > 0 ? (void *)(result + 1) : data,
+        /*.data         =*/ obj_alloc_size > 0 ? (void *)((char *) result + GGML_TENSOR_SIZE) : data,
         /*.name         =*/ { 0 },
         /*.extra        =*/ NULL,
         /*.padding      =*/ { 0 },

@@ -66,6 +66,9 @@
 // (for 32-bit wasm, the first conditional is true and GGML_MEM_ALIGN stays 4.)
 // ref: https://github.com/ggml-org/llama.cpp/pull/18628
     #define GGML_MEM_ALIGN 8
+#elif defined(__sw_64__)
+// SW8A 256-bit SIMD loads (VLDD/VMAS kernels) require 32-byte alignment.
+    #define GGML_MEM_ALIGN 32
 #else
     #define GGML_MEM_ALIGN 16
 #endif
@@ -550,7 +553,9 @@ extern "C" {
         char padding[8];
     };
 
-    static const size_t GGML_TENSOR_SIZE = sizeof(struct ggml_tensor);
+    // Padded so that the data pointer (tensor + GGML_TENSOR_SIZE) keeps GGML_MEM_ALIGN.
+    // On most targets this equals sizeof(struct ggml_tensor).
+    static const size_t GGML_TENSOR_SIZE = GGML_PAD(sizeof(struct ggml_tensor), GGML_MEM_ALIGN);
 
     typedef struct ggml_tensor * ggml_tensor_t;
 

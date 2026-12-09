@@ -1646,13 +1646,18 @@ void llm_graph_result::reset() {
     const size_t meta_size = ggml_tensor_overhead()*max_nodes + ggml_graph_overhead_custom(max_nodes, false);
     if (meta_size != buf_compute_meta_size) {
         // not make_unique: it would zero the whole reserve and make its pages resident
-        buf_compute_meta.reset(new uint8_t[meta_size]);
+        // extra headroom so buf_compute_meta_aligned can be rounded up to GGML_MEM_ALIGN
+        buf_compute_meta.reset(new uint8_t[meta_size + GGML_MEM_ALIGN - 1]);
         buf_compute_meta_size = meta_size;
+    }
+    {
+        const uintptr_t addr = (uintptr_t) buf_compute_meta.get();
+        buf_compute_meta_aligned = (uint8_t *) ((addr + GGML_MEM_ALIGN - 1) & ~(uintptr_t) (GGML_MEM_ALIGN - 1));
     }
 
     ggml_init_params params = {
         /*.mem_size   =*/ buf_compute_meta_size,
-        /*.mem_buffer =*/ buf_compute_meta.get(),
+        /*.mem_buffer =*/ buf_compute_meta_aligned,
         /*.no_alloc   =*/ true,
     };
 
