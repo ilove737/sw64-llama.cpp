@@ -476,6 +476,32 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
         if (GGML_LSX)
             list(APPEND ARCH_FLAGS -mlsx)
         endif()
+    elseif (GGML_SYSTEM_ARCH STREQUAL "sw_64")
+        message(STATUS "sw_64 detected")
+
+        include(CheckCCompilerFlag)
+        check_c_compiler_flag("-march=sw8a -msimd" HAVE_SW8A_SIMD)
+        if (HAVE_SW8A_SIMD)
+            message(STATUS "SW8A SIMD enabled")
+            list(APPEND GGML_CPU_SOURCES ggml-cpu/arch/sw64/quants.c)
+            list(APPEND ARCH_FLAGS -march=sw8a -msimd)
+
+            # sw64 has no SW8A repack kernels and ggml_repack_get_optimal_repack_type()
+            # returns nullptr on sw64 (runtime no-op); still link the generic gemv/gemm
+            # bodies under their plain names via the generic-arch rename mechanism.
+            set_source_files_properties(ggml-cpu/repack.cpp
+                PROPERTIES COMPILE_DEFINITIONS GGML_CPU_GENERIC)
+
+            # sw64 has no SW8A repack kernels and ggml_repack_get_optimal_repack_type()
+            # returns nullptr on sw64 (runtime no-op); still link the generic gemv/gemm
+            # bodies under their plain names via the generic-arch rename mechanism.
+            set_source_files_properties(ggml-cpu/repack.cpp
+                PROPERTIES COMPILE_DEFINITIONS GGML_CPU_GENERIC)
+        else()
+            message(STATUS "SW8A SIMD not supported by compiler, using generic implementations")
+            list(APPEND ARCH_FLAGS -DGGML_CPU_GENERIC)
+        endif()
+
     elseif (GGML_SYSTEM_ARCH STREQUAL "riscv64")
         message(STATUS "riscv64 detected")
         list(APPEND GGML_CPU_SOURCES
