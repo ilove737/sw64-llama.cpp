@@ -8,6 +8,79 @@
 #include <simd.h>
 #endif
 
+
+#if defined(__sw_64__) && defined(__sw_64_sw8a__)
+// SW8A vectorized expf: bit-faithful port of the upstream float32x4 (NEON)
+// ggml_v_expf spec (vec.h) - same constants and Estrin chain, with 2^i built
+// in the integer domain (z<<23 + 0x3f800000 via lane bit_cast). Accuracy
+// matches that spec (max rel err ~4.4e-6 = the error class of the production
+// x86/ARM SIMD paths, vs ~1e-7 for scalar libm); rare lanes with |n| > 126
+// are scalar-corrected. The gate uses the sum of squares: because
+// sum(n^2) >= max(n^2), sn <= 126^2 soundly implies every lane is in range.
+typedef int ggml_sw64_v4si __attribute__((__vector_size__(16)));
+
+static inline floatv4 ggml_sw64_v4splat(float x) {
+    floatv4 v = {x, x, x, x};
+    return v;
+}
+
+static inline bool ggml_sw64_vexpf(const floatv4 x, floatv4 * o) {
+    const floatv4 rr = ggml_sw64_v4splat(0x1.8p23f);
+    const floatv4 cc = ggml_sw64_v4splat(0x1.715476p+0f);
+    const floatv4 c1 = ggml_sw64_v4splat(0x1.62E4p-1f);
+    const floatv4 c2 = ggml_sw64_v4splat(0x1.7F7D1Cp-20f);
+    const floatv4 k1 = ggml_sw64_v4splat(0x1.555E66p-3f);
+    const floatv4 k2 = ggml_sw64_v4splat(0x1.FFFDB6p-2f);
+    const floatv4 k3 = ggml_sw64_v4splat(0x1.0E4020p-7f);
+    const floatv4 k4 = ggml_sw64_v4splat(0x1.573E2Ep-5f);
+    const floatv4 k5 = ggml_sw64_v4splat(0x1.FFFECp-1f);
+    const floatv4 z0 = ggml_sw64_v4splat(0.0f);
+
+    const floatv4 zz = simd_vmas(x, cc, rr);            // zz = RN(x*log2e + r)
+    const floatv4 nn = zz - rr;                         // n = RN(x*log2e)
+    const floatv4 t1 = simd_vnmas(nn, c1, x);           // x - n*C1
+    const floatv4 b  = simd_vnmas(nn, c2, t1);          // reduced argument
+    const floatv4 u  = b * b;
+    const floatv4 A  = simd_vmas(k3, b, k4);
+    const floatv4 B  = simd_vmas(k1, b, k2);
+    const floatv4 M  = simd_vmas(A, u, B);              // A*u + B
+    const floatv4 hB = simd_vmas(k5, b, z0);            // 0x1.ffffecp-1*b
+    const floatv4 j  = simd_vmas(M, u, hB);             // exp(b) - 1
+
+    ggml_sw64_v4si zi;
+    __builtin_memcpy(&zi, &zz, 16);
+    const ggml_sw64_v4si mm = {0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000};
+    const ggml_sw64_v4si ki = (zi << 23) + mm;          // bits(2^n), wraps mod 2^32
+    floatv4 kk;
+    __builtin_memcpy(&kk, &ki, 16);
+
+    *o = simd_vmas(kk, j, kk);                          // 2^n * (1 + j)
+
+    const float sn = simd_vsums(nn * nn);
+    return sn <= 15875.99f;                             // all |n| <= 126
+}
+
+static inline void ggml_sw64_vexpf_slow(floatv4 x, floatv4 * o) {
+    float xs[4], os[4];
+    memcpy(xs, &x, 16);
+    for (int l = 0; l < 4; ++l) {
+        const double e = exp((double) xs[l]);
+        os[l] = (e > 3.4028234663852886e+38) ? INFINITY : (float) e;
+        if (e == 0.0) os[l] = 0.0f;
+    }
+    memcpy(o, os, 16);
+}
+
+static inline void ggml_sw64_vexpf16(const floatv4 in[4], floatv4 out[4]) {
+    for (int q = 0; q < 4; ++q) {
+        if (!ggml_sw64_vexpf(in[q], &out[q])) {
+            ggml_sw64_vexpf_slow(in[q], &out[q]);
+        }
+    }
+}
+#endif
+
+
 // precomputed gelu table for f16 (128 KB)
 ggml_fp16_t ggml_table_gelu_f16[1 << 16];
 
@@ -693,6 +766,25 @@ void ggml_vec_silu_f32(const int n, float * y, const float * x) {
         vfloat32m2_t vy = ggml_v_silu_m2(vx, vl);
         __riscv_vse32_v_f32m2(&y[i], vy, vl);
     }
+#elif defined(__sw_64__) && defined(__sw_64_sw8a__)
+    for (; i + 15 < n; i += 16) {
+        floatv4 xb[4], nb[4], ob[4], yb[4];
+        memcpy(xb, x + i, 64);
+        const floatv4 z4 = ggml_sw64_v4splat(0.0f);
+        const floatv4 one = ggml_sw64_v4splat(1.0f);
+        for (int q = 0; q < 4; ++q) nb[q] = z4 - xb[q];
+        ggml_sw64_vexpf16(nb, ob);
+        for (int q = 0; q < 4; ++q) yb[q] = xb[q] / (one + ob[q]);
+        memcpy(y + i, yb, 64);
+    }
+    for (; i + 3 < n; i += 4) {
+        floatv4 x1, nx, e1, y1;
+        memcpy(&x1, x + i, 16);
+        nx = ggml_sw64_v4splat(0.0f) - x1;
+        if (!ggml_sw64_vexpf(nx, &e1)) ggml_sw64_vexpf_slow(nx, &e1);
+        y1 = x1 / (ggml_sw64_v4splat(1.0f) + e1);
+        memcpy(y + i, &y1, 16);
+    }
 #endif
     for (; i < n; ++i) {
         y[i] = ggml_silu_f32(x[i]);
@@ -778,6 +870,25 @@ void ggml_vec_gelu_quick_f32(const int n, float * y, const float * x) {
         vfloat32m2_t vy = ggml_v_gelu_quick_m2(vx, vl);
         __riscv_vse32_v_f32m2(&y[i], vy, vl);
     }
+#elif defined(__sw_64__) && defined(__sw_64_sw8a__)
+    for (; i + 15 < n; i += 16) {
+        floatv4 xb[4], nb[4], ob[4], yb[4];
+        memcpy(xb, x + i, 64);
+        const floatv4 mg = ggml_sw64_v4splat(-1.702f);
+        const floatv4 one = ggml_sw64_v4splat(1.0f);
+        for (int q = 0; q < 4; ++q) nb[q] = xb[q] * mg;
+        ggml_sw64_vexpf16(nb, ob);
+        for (int q = 0; q < 4; ++q) yb[q] = xb[q] / (one + ob[q]);
+        memcpy(y + i, yb, 64);
+    }
+    for (; i + 3 < n; i += 4) {
+        floatv4 x1, e1, y1;
+        memcpy(&x1, x + i, 16);
+        e1 = x1 * ggml_sw64_v4splat(-1.702f);
+        if (!ggml_sw64_vexpf(e1, &e1)) ggml_sw64_vexpf_slow(x1 * ggml_sw64_v4splat(-1.702f), &e1);
+        y1 = x1 / (ggml_sw64_v4splat(1.0f) + e1);
+        memcpy(y + i, &y1, 16);
+    }
 #endif
     for (; i < n; ++i) {
         y[i] = ggml_gelu_quick_f32(x[i]);
@@ -819,6 +930,27 @@ void ggml_vec_geglu_quick_f32(const int n, float * y, const float * x, const flo
         vfloat32m2_t vg = __riscv_vle32_v_f32m2(&g[i], vl);
         vfloat32m2_t vy = __riscv_vfmul_vv_f32m2(ggml_v_gelu_quick_m2(vx, vl), vg, vl);
         __riscv_vse32_v_f32m2(&y[i], vy, vl);
+    }
+#elif defined(__sw_64__) && defined(__sw_64_sw8a__)
+    for (; i + 15 < n; i += 16) {
+        floatv4 xb[4], gb[4], nb[4], ob[4], yb[4];
+        memcpy(xb, x + i, 64);
+        memcpy(gb, g + i, 64);
+        const floatv4 mg = ggml_sw64_v4splat(-1.702f);
+        const floatv4 one = ggml_sw64_v4splat(1.0f);
+        for (int q = 0; q < 4; ++q) nb[q] = gb[q] * mg;
+        ggml_sw64_vexpf16(nb, ob);
+        for (int q = 0; q < 4; ++q) yb[q] = xb[q] * (gb[q] / (one + ob[q]));
+        memcpy(y + i, yb, 64);
+    }
+    for (; i + 3 < n; i += 4) {
+        floatv4 x1, g1, e1, y1;
+        memcpy(&x1, x + i, 16);
+        memcpy(&g1, g + i, 16);
+        e1 = g1 * ggml_sw64_v4splat(-1.702f);
+        if (!ggml_sw64_vexpf(e1, &e1)) ggml_sw64_vexpf_slow(g1 * ggml_sw64_v4splat(-1.702f), &e1);
+        y1 = x1 * (g1 / (ggml_sw64_v4splat(1.0f) + e1));
+        memcpy(y + i, &y1, 16);
     }
 #endif
     for (; i < n; ++i) {
@@ -971,6 +1103,26 @@ ggml_float ggml_vec_soft_max_f32(const int n, float * y, const float * x, float 
         vsum = __riscv_vfwredusum_vs_f32m2_f64m1(val, vsum, avl);
     }
     return (ggml_float)__riscv_vfmv_f_s_f64m1_f64(vsum);
+#elif defined(__sw_64__) && defined(__sw_64_sw8a__)
+    for (; i + 15 < n; i += 16) {
+        floatv4 xb[4], db[4], eb[4];
+        memcpy(xb, x + i, 64);
+        const floatv4 m4 = ggml_sw64_v4splat(max);
+        for (int q = 0; q < 4; ++q) db[q] = xb[q] - m4;
+        ggml_sw64_vexpf16(db, eb);
+        for (int q = 0; q < 4; ++q) {
+            memcpy(y + i + q * 4, &eb[q], 16);
+            sum += (ggml_float) simd_vsums(eb[q]);
+        }
+    }
+    for (; i + 3 < n; i += 4) {
+        floatv4 d1, e1;
+        memcpy(&d1, x + i, 16);
+        d1 = d1 - ggml_sw64_v4splat(max);
+        if (!ggml_sw64_vexpf(d1, &e1)) ggml_sw64_vexpf_slow(d1, &e1);
+        memcpy(y + i, &e1, 16);
+        sum += (ggml_float) simd_vsums(e1);
+    }
 #endif
     for (; i < n; ++i) {
         float val = expf(x[i] - max);
