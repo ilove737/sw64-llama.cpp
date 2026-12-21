@@ -35,6 +35,41 @@ static inline void ggml_sw64_enable_bf16(void) {
         enabled = true;
     }
 }
+
+// Raw FPCR accessors (the operand is a float register holding the mask by bit pattern).
+static inline uint64_t ggml_sw64_fpcr_get(void) {
+    double d;
+    uint64_t u;
+    __asm__ volatile("rfpcr %0" : "=f"(d));
+    std::memcpy(&u, &d, sizeof(u));
+    return u;
+}
+
+static inline void ggml_sw64_fpcr_set(uint64_t u) {
+    double d;
+    std::memcpy(&d, &u, sizeof(d));
+    __asm__ volatile("wfpcr %0" :: "f"(d));
+}
+
+// RAII: hold FPCR bit 3 clear (FP16 decode) for the duration of an F16 SIMD dot.
+// The bf16 kernel latches bit 3 = 1 once per thread, and ggml_vec_dot_f16* may run
+// on the same worker, so the FP16 mode has to be asserted (and restored) per call.
+struct ggml_sw64_fp16_mode {
+    uint64_t saved;
+    bool restore;
+    ggml_sw64_fp16_mode() : saved(0), restore(false) {
+        saved = ggml_sw64_fpcr_get();
+        restore = (saved & (UINT64_C(1) << 3)) != 0;
+        if (restore) {
+            ggml_sw64_fpcr_set(saved & ~(UINT64_C(1) << 3));
+        }
+    }
+    ~ggml_sw64_fp16_mode() {
+        if (restore) {
+            ggml_sw64_fpcr_set(saved);
+        }
+    }
+};
 #endif
 
 void ggml_vec_dot_f32(int n, float * GGML_RESTRICT s, size_t bs, const float * GGML_RESTRICT x, size_t bx, const float * GGML_RESTRICT y, size_t by, int nrc) {
@@ -347,7 +382,34 @@ void ggml_vec_dot_f16(int n, float * GGML_RESTRICT s, size_t bs, ggml_fp16_t * G
     ggml_float sumf = 0.0;
 
 
-#if defined(GGML_SIMD)
+#if defined(__sw_64__) && defined(__sw_64_sw8a__)
+    // VFCVTHS (FP16->f32, FPCR bit 3 = 0) + VMAS. See the bf16 kernel above for the
+    // instruction pattern; the FP16 decode mode is asserted by the RAII guard.
+    if (n >= 16 && ((((uintptr_t) x) | ((uintptr_t) y)) & 31) == 0) {
+        ggml_sw64_fp16_mode fp16_mode;
+        floatv4 c0 = {0.0f, 0.0f, 0.0f, 0.0f};
+        floatv4 c1 = {0.0f, 0.0f, 0.0f, 0.0f};
+        floatv4 c2 = {0.0f, 0.0f, 0.0f, 0.0f};
+        floatv4 c3 = {0.0f, 0.0f, 0.0f, 0.0f};
+        int i = 0;
+        for (; i + 16 <= n; i += 16) {
+            const doublev4 va = *(const ggml_sw64_v256 *)(x + i);
+            const doublev4 vb = *(const ggml_sw64_v256 *)(y + i);
+            c0 = simd_vmas(simd_vfcvths(va, 0), simd_vfcvths(vb, 0), c0);
+            c1 = simd_vmas(simd_vfcvths(va, 1), simd_vfcvths(vb, 1), c1);
+            c2 = simd_vmas(simd_vfcvths(va, 2), simd_vfcvths(vb, 2), c2);
+            c3 = simd_vmas(simd_vfcvths(va, 3), simd_vfcvths(vb, 3), c3);
+        }
+        sumf += (ggml_float) simd_vsums((c0 + c1) + (c2 + c3));
+        for (; i < n; ++i) {
+            sumf += (ggml_float)(GGML_CPU_FP16_TO_FP32(x[i])*GGML_CPU_FP16_TO_FP32(y[i]));
+        }
+    } else {
+        for (int i = 0; i < n; ++i) {
+            sumf += (ggml_float)(GGML_CPU_FP16_TO_FP32(x[i])*GGML_CPU_FP16_TO_FP32(y[i]));
+        }
+    }
+#elif defined(GGML_SIMD)
     #if defined(__ARM_FEATURE_SVE)
         const int ggml_f16_epr = svcnth();
         const int ggml_f16_step = 8 * ggml_f16_epr;
@@ -461,8 +523,34 @@ void ggml_vec_dot_f16_f32(int n, float * GGML_RESTRICT s, size_t bs, const ggml_
     ggml_float sumf = 0.0;
     int i = 0;
 
-    // on AVX512 and AVX with F16C, x is widened to F32 in-register and accumulated in F32 over 4 independent sums
-#if defined(__AVX512F__)
+#if defined(__sw_64__) && defined(__sw_64_sw8a__)
+    // VFCVTHS (FP16->f32) + VMAS with the f32 operand loaded directly as floatv4;
+    // the common tail below covers both the leftovers and the unaligned fallback.
+    if (n >= 16 && ((((uintptr_t) x) | ((uintptr_t) y)) & 31) == 0) {
+        ggml_sw64_fp16_mode fp16_mode;
+        floatv4 c0 = {0.0f, 0.0f, 0.0f, 0.0f};
+        floatv4 c1 = {0.0f, 0.0f, 0.0f, 0.0f};
+        floatv4 c2 = {0.0f, 0.0f, 0.0f, 0.0f};
+        floatv4 c3 = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (; i + 16 <= n; i += 16) {
+            const doublev4 va = *(const ggml_sw64_v256 *)(x + i);
+            const floatv4 b0 = *(const floatv4 *)(y + i + 0);
+            const floatv4 b1 = *(const floatv4 *)(y + i + 4);
+            const floatv4 b2 = *(const floatv4 *)(y + i + 8);
+            const floatv4 b3 = *(const floatv4 *)(y + i + 12);
+            c0 = simd_vmas(simd_vfcvths(va, 0), b0, c0);
+            c1 = simd_vmas(simd_vfcvths(va, 1), b1, c1);
+            c2 = simd_vmas(simd_vfcvths(va, 2), b2, c2);
+            c3 = simd_vmas(simd_vfcvths(va, 3), b3, c3);
+        }
+        sumf += (ggml_float) simd_vsums((c0 + c1) + (c2 + c3));
+    }
+    // leftovers
+    for (; i < n; ++i) {
+        sumf += (ggml_float)(GGML_CPU_FP16_TO_FP32(x[i])*y[i]);
+    }
+    *s = sumf;
+#elif defined(__AVX512F__)
     __m512 acc0 = _mm512_setzero_ps();
     __m512 acc1 = _mm512_setzero_ps();
     __m512 acc2 = _mm512_setzero_ps();
