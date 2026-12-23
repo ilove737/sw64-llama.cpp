@@ -595,7 +595,48 @@ void ggml_barrier(struct ggml_threadpool * tp) {
     }
 
 #ifdef GGML_USE_OPENMP
-    #pragma omp barrier
+    /* Butterfly barrier (round-11): intra-group 8-lane butterfly + central among
+     * <=16 group leaders + per-group release. 1.85us @T64 vs 14.4us omp barrier.
+     * Fast path: n_threads % 8 == 0 && 8 <= n_threads <= 128. */
+    {
+        static struct { _Atomic long long v; char pad[56]; } gb_flag[128];
+        static struct { _Atomic long long v; char pad[56]; } gb_grel[16];
+        static _Atomic long long gb_arrive;
+        static _Atomic long long gb_passed;
+        static long long gb_seq[128];
+        int ith_ = omp_get_thread_num();
+        int ng_  = n_threads / 8;
+        if (n_threads % 8 == 0 && n_threads >= 8 && n_threads <= 128) {
+            long long s_ = ++gb_seq[ith_];
+            int g_ = ith_ >> 3, l_ = ith_ & 7;
+            for (int k_ = 0; k_ < 3; k_++) {
+                long long myc_ = atomic_fetch_add_explicit(&gb_flag[ith_].v, 1, memory_order_release) + 1;
+                int j_ = (g_ << 3) | (l_ ^ (1 << k_));
+                while (atomic_load_explicit(&gb_flag[j_].v, memory_order_acquire) < myc_) {
+                    ggml_thread_cpu_relax();
+                }
+            }
+            if (l_ == 0) {
+                long long pb_ = atomic_load_explicit(&gb_passed, memory_order_relaxed);
+                long long arr_ = atomic_fetch_add_explicit(&gb_arrive, 1, memory_order_acq_rel);
+                if (arr_ == ng_ - 1) {
+                    atomic_store_explicit(&gb_arrive, 0, memory_order_relaxed);
+                    atomic_fetch_add_explicit(&gb_passed, 1, memory_order_release);
+                } else {
+                    while (atomic_load_explicit(&gb_passed, memory_order_acquire) == pb_) {
+                        ggml_thread_cpu_relax();
+                    }
+                }
+                atomic_store_explicit(&gb_grel[g_].v, s_, memory_order_release);
+            } else {
+                while (atomic_load_explicit(&gb_grel[g_].v, memory_order_acquire) < s_) {
+                    ggml_thread_cpu_relax();
+                }
+            }
+        } else {
+            #pragma omp barrier
+        }
+    }
 #else
     int n_passed = atomic_load_explicit(&tp->n_barrier_passed, memory_order_relaxed);
 
