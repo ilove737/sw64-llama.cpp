@@ -204,7 +204,10 @@ mtmd_subcontext::mtmd_subcontext(const mtmd_model & model, mtmd_backends & backe
 
     debug_output_embeddings = std::getenv("MTMD_DEBUG_EMBEDDINGS") != nullptr;
 
-    buf_compute_meta.resize(max_nodes * ggml_tensor_overhead() + ggml_graph_overhead_custom(max_nodes, false));
+    // +GGML_MEM_ALIGN slack: std::vector data() may be under-aligned (16B) while ggml_init
+    // requires GGML_MEM_ALIGN alignment (32B on sw_64 for 256-bit SIMD kernels); the aligned
+    // pointer is computed at the use site (mtmd-graph.cpp).
+    buf_compute_meta.resize(GGML_MEM_ALIGN + max_nodes * ggml_tensor_overhead() + ggml_graph_overhead_custom(max_nodes, false));
 
     auto batch = get_dummy_batch();
     if (model.modality != MTMD_MODALITY_GEN_AUDIO) {

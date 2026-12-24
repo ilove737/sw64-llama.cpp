@@ -33,9 +33,13 @@ mtmd_graph::mtmd_graph(mtmd_subcontext * ctx, const mtmd_image_f32 & img) :
         eps(hparams.eps),
         kq_scale(d_head > 0 ? 1.0f / sqrtf((float)d_head) : 0.0f),
         flash_attn_type(ctx->flash_attn_type) {
+    // align up: std::vector data() may be under-aligned for GGML_MEM_ALIGN (32B on sw_64);
+    // mtmd_subcontext reserves GGML_MEM_ALIGN slack so the aligned pointer still fits.
+    uint8_t *  meta_raw  = ctx->buf_compute_meta.data();
+    uintptr_t  meta_algn = ((uintptr_t) meta_raw + GGML_MEM_ALIGN - 1) & ~(uintptr_t) (GGML_MEM_ALIGN - 1);
     struct ggml_init_params params = {
-        /*.mem_size   =*/ ctx->buf_compute_meta.size(),
-        /*.mem_buffer =*/ ctx->buf_compute_meta.data(),
+        /*.mem_size   =*/ ctx->buf_compute_meta.size() - (meta_algn - (uintptr_t) meta_raw),
+        /*.mem_buffer =*/ (void *) meta_algn,
         /*.no_alloc   =*/ true,
     };
     ctx0_ptr.reset(ggml_init(params));
