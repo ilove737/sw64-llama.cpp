@@ -302,6 +302,26 @@ void ggml_vec_dot_f32(int n, float * GGML_RESTRICT s, size_t bs, const float * G
     *s = sumf;
 }
 
+// y[i] = (x[i] * s) * w[i], used by the fused RMS_NORM + MUL path.
+void ggml_vec_scale_mul_f32(int n, float * GGML_RESTRICT y, const float * GGML_RESTRICT x, const float * GGML_RESTRICT w, float s) {
+    int i = 0;
+#if defined(__sw_64__) && defined(__sw_64_sw8a__)
+    if (n >= 4 && ((((uintptr_t) x) | ((uintptr_t) y) | ((uintptr_t) w)) & 15) == 0) {
+        const floatv4 vs = {s, s, s, s};
+        for (; i + 4 <= n; i += 4) {
+            const floatv4 vx = *(const floatv4 *)(x + i);
+            const floatv4 vw = *(const floatv4 *)(w + i);
+            floatv4 vy = vx * vs;
+            vy = vy * vw;
+            *(floatv4 *)(y + i) = vy;
+        }
+    }
+#endif
+    for (; i < n; ++i) {
+        y[i] = (x[i] * s) * w[i];
+    }
+}
+
 // SW8A BF16 x F32 dot: weights are decoded with VFCVTHS, activations are
 // already F32 (skip the F32->BF16->F32 round-trip and its work buffer).
 void ggml_vec_dot_bf16_f32(int n, float * GGML_RESTRICT s, size_t bs, const ggml_bf16_t * GGML_RESTRICT x, size_t bx, const float * GGML_RESTRICT y, size_t by, int nrc) {

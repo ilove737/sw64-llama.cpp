@@ -3875,6 +3875,47 @@ static int ggml_cpu_try_fuse_ops(
 
     struct ggml_tensor * node = cgraph->nodes[node_n];
 
+    if (node->op == GGML_OP_GATED_DELTA_NET && node->src[0] &&
+            node->src[0]->type == GGML_TYPE_F32 && node->src[2] &&
+            node->src[2]->ne[2] == 1 && node->src[2]->ne[3] == 1 &&
+            ggml_node_get_use_count(cgraph, node_n) == 2) {
+        int j = node_n + 1;
+        int view_idx = -1;
+        while (j < cgraph->n_nodes) {
+            struct ggml_tensor * n = cgraph->nodes[j];
+            if ((n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                ++j;
+                continue;
+            }
+            if (ggml_op_is_empty(n->op)) {
+                if (n->op == GGML_OP_VIEW && n->view_src == node) {
+                    const int64_t S_v = node->src[2]->ne[0];
+                    const int64_t H = node->src[2]->ne[1];
+                    const size_t attn_bytes = (size_t) S_v * H * sizeof(float);
+                    if ((const char *) n->data == (const char *) node->data + attn_bytes) {
+                        view_idx = j;
+                    }
+                }
+                ++j;
+                continue;
+            }
+            break;
+        }
+        if (j < cgraph->n_nodes && view_idx >= 0) {
+            struct ggml_tensor * cpy = cgraph->nodes[j];
+            struct ggml_tensor * nsv = cgraph->nodes[view_idx];
+            if (cpy->op == GGML_OP_CPY && cpy->src[0] == nsv &&
+                    cpy->type == GGML_TYPE_F32 && ggml_is_contiguous(cpy) &&
+                    ggml_is_contiguous(nsv) && cpy->data && cpy->data != node->data &&
+                    ggml_node_get_use_count(cgraph, view_idx) == 1 &&
+                    ggml_nelements(cpy) == ggml_nelements(nsv)) {
+                if (ggml_compute_forward_gated_delta_net_fused_cpy(params, node, (float *) cpy->data)) {
+                    return j - node_n;
+                }
+            }
+        }
+    }
+
     if (node->op == GGML_OP_ADD) {
         if (node->type == GGML_TYPE_F32 && ggml_is_contiguous(node) &&
                 node->src[0] && node->src[1] &&
@@ -3954,6 +3995,21 @@ static int ggml_cpu_try_fuse_ops(
 
                 ggml_compute_forward_rms_norm_mul_fused(params, node, mul_node);
                 return 1;
+            }
+        }
+        // RMS_NORM + SCALE (bias == 0) fusion
+        const enum ggml_op fuse_scale_ops[] = { GGML_OP_RMS_NORM, GGML_OP_SCALE };
+        if (ggml_can_fuse(cgraph, node_n, fuse_scale_ops, 2)) {
+            struct ggml_tensor * scale_node = cgraph->nodes[node_n + 1];
+            if (node->src[0] && node->src[0]->type == GGML_TYPE_F32 &&
+                    scale_node->type == GGML_TYPE_F32 && scale_node->src[0] == node &&
+                    ggml_is_contiguous(node->src[0]) && ggml_is_contiguous(scale_node)) {
+                float scale_b = 1.0f;
+                memcpy(&scale_b, (const float *) scale_node->op_params + 1, sizeof(float));
+                if (scale_b == 0.0f) {
+                    ggml_compute_forward_rms_norm_scale_fused(params, node, scale_node);
+                    return 1;
+                }
             }
         }
     }

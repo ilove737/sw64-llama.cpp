@@ -4339,9 +4339,7 @@ static void ggml_compute_forward_rms_norm_f32(
                     const int64_t i13 = i03 % ne13;
                     const float * w = (float *) ((char *) src1->data + i11*nb11 + i12*nb12 + i13*nb13);
 
-                    for (int64_t i00 = 0; i00 < ne00; i00++) {
-                        y[i00] = x[i00] * scale * w[i00];
-                    }
+                    ggml_vec_scale_mul_f32((int) ne00, y, x, w, scale);
                 } else {
                     memcpy(y, x, ne00 * sizeof(float));
                     ggml_vec_scale_f32(ne00, y, scale);
@@ -4438,6 +4436,55 @@ void ggml_compute_forward_rms_norm_mul_fused(
             {
                 GGML_ABORT("fatal error");
             }
+    }
+}
+
+// Fused RMS_NORM + SCALE (bias == 0): dst = (rms_norm(src0) * s)
+void ggml_compute_forward_rms_norm_scale_fused(
+        const ggml_compute_params * params,
+        ggml_tensor * dst_rms_norm,
+        ggml_tensor * dst_scale) {
+    const ggml_tensor * src0 = dst_rms_norm->src[0];
+    GGML_ASSERT(ggml_are_same_shape(src0, dst_scale));
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 && dst_scale->type == GGML_TYPE_F32);
+    GGML_ASSERT(src0->nb[0] == sizeof(float));
+
+    float eps;
+    memcpy(&eps, dst_rms_norm->op_params, sizeof(float));
+    float s, b;
+    memcpy(&s, dst_scale->op_params, sizeof(float));
+    memcpy(&b, (const float *) dst_scale->op_params + 1, sizeof(float));
+    GGML_ASSERT(b == 0.0f);
+    GGML_UNUSED(b);
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+    const int64_t ne00 = src0->ne[0];
+    const int64_t ne01 = src0->ne[1];
+    const int64_t ne02 = src0->ne[2];
+    const int64_t ne03 = src0->ne[3];
+
+    for (int64_t i03 = 0; i03 < ne03; ++i03) {
+        for (int64_t i02 = 0; i02 < ne02; ++i02) {
+            for (int64_t i01 = ith; i01 < ne01; i01 += nth) {
+                const float * x = (const float *) ((const char *) src0->data
+                    + i01 * src0->nb[1] + i02 * src0->nb[2] + i03 * src0->nb[3]);
+                float * y = (float *) ((char *) dst_scale->data
+                    + i01 * dst_scale->nb[1] + i02 * dst_scale->nb[2] + i03 * dst_scale->nb[3]);
+
+                ggml_float sum = 0.0;
+                for (int64_t i00 = 0; i00 < ne00; ++i00) {
+                    sum += (ggml_float) (x[i00] * x[i00]);
+                }
+                const float mean = (float) (sum / ne00);
+                const float scale_norm = 1.0f / sqrtf(mean + eps);
+
+                for (int64_t i00 = 0; i00 < ne00; ++i00) {
+                    const float v = x[i00] * scale_norm;
+                    y[i00] = v * s;
+                }
+            }
+        }
     }
 }
 
@@ -11636,18 +11683,15 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
 
 
 template <typename T>
-static void ggml_compute_forward_gated_delta_net_t(
+static bool ggml_compute_forward_gated_delta_net_try_fast(
         const ggml_compute_params * params,
-        ggml_tensor * dst) {
+        ggml_tensor * dst,
+        float * state_dst_override) {
 
-    ggml_tensor * V = dst->src[2];
-    int64_t nr = V->ne[1] * V->ne[3];
-
-    // sw64-numa-replica: parallelize single-token F32 decode over (head, state row).
-    // The default path assigns one whole head (S_v x S_v state) per thread, so
-    // with 32 heads only 32 of 128 threads work.  For n_tokens == 1, K == 1 and
-    // no replay, every state row is independent.
-    if constexpr (std::is_same_v<T, float>) {
+    if constexpr (!std::is_same_v<T, float>) {
+        return false;
+    } else {
+        ggml_tensor * V = dst->src[2];
         ggml_tensor * Q = dst->src[0];
         ggml_tensor * Kt = dst->src[1];
         ggml_tensor * G = dst->src[3];
@@ -11662,48 +11706,67 @@ static void ggml_compute_forward_gated_delta_net_t(
         const int64_t K = ggml_get_op_params_i32(dst, 0);
         const bool kda = (G->ne[0] == S_v);
 
-        if (!kda && !src_pk && K == 1 && n_tokens == 1 && n_seqs == 1 &&
-                ggml_is_contiguous_rows(Q) && ggml_is_contiguous_rows(Kt) &&
-                ggml_is_contiguous_rows(V) && ggml_is_contiguous(G) &&
-                ggml_is_contiguous(Beta) && ggml_is_contiguous(State)) {
-            const int64_t neq1 = Q->ne[1];
-            const int64_t nek1 = Kt->ne[1];
-            const float * state_in_base = (const float *) State->data;
-            float * attn_out_base = (float *) dst->data;
-            float * state_out_base = attn_out_base + S_v * H;
-            const float scale = 1.0f / sqrtf((float) S_v);
-            const int64_t total = H * S_v;
-            const int64_t nth = params->nth;
-            const int64_t ith = params->ith;
-
-            for (int64_t t = ith; t < total; t += nth) {
-                const int64_t iv1 = t / S_v;
-                const int64_t j   = t % S_v;
-                const int64_t iq1 = iv1 % neq1;
-                const int64_t ik1 = iv1 % nek1;
-
-                const float * q_d = (const float *) ((const char *) Q->data + iq1 * Q->nb[1]);
-                const float * k_d = (const float *) ((const char *) Kt->data + ik1 * Kt->nb[1]);
-                const float * v_d = (const float *) ((const char *) V->data + iv1 * V->nb[1]);
-                const float * g_d = (const float *) ((const char *) G->data + iv1 * G->nb[1]);
-                const float beta_val = *(const float *) ((const char *) Beta->data + iv1 * Beta->nb[1]);
-
-                float * s_out = state_out_base + (iv1 * S_v + j) * S_v;
-                const float * s_in = state_in_base + (iv1 * S_v + j) * S_v;
-                memcpy(s_out, s_in, S_v * sizeof(float));
-
-                ggml_vec_scale_f32(S_v, s_out, expf(g_d[0]));
-
-                float sum = 0.0f;
-                ggml_vec_dot_f32(S_v, &sum, 0, s_out, 0, k_d, 0, 1);
-                const float delta = (v_d[j] - sum) * beta_val;
-                ggml_vec_mad_f32(S_v, s_out, k_d, delta);
-
-                ggml_vec_dot_f32(S_v, &sum, 0, s_out, 0, q_d, 0, 1);
-                attn_out_base[iv1 * S_v + j] = sum * scale;
-            }
-            return;
+        if (kda || src_pk || K != 1 || n_tokens != 1 || n_seqs != 1 ||
+                !ggml_is_contiguous_rows(Q) || !ggml_is_contiguous_rows(Kt) ||
+                !ggml_is_contiguous_rows(V) || !ggml_is_contiguous(G) ||
+                !ggml_is_contiguous(Beta) || !ggml_is_contiguous(State)) {
+            return false;
         }
+
+        const int64_t neq1 = Q->ne[1];
+        const int64_t nek1 = Kt->ne[1];
+        const float * state_in_base = (const float *) State->data;
+        float * attn_out_base = (float *) dst->data;
+        float * state_out_base = state_dst_override ? state_dst_override : attn_out_base + S_v * H;
+        const float scale = 1.0f / sqrtf((float) S_v);
+        const int64_t total = H * S_v;
+        const int64_t nth = params->nth;
+        const int64_t ith = params->ith;
+
+        for (int64_t t = ith; t < total; t += nth) {
+            const int64_t iv1 = t / S_v;
+            const int64_t j   = t % S_v;
+            const int64_t iq1 = iv1 % neq1;
+            const int64_t ik1 = iv1 % nek1;
+
+            const float * q_d = (const float *) ((const char *) Q->data + iq1 * Q->nb[1]);
+            const float * k_d = (const float *) ((const char *) Kt->data + ik1 * Kt->nb[1]);
+            const float * v_d = (const float *) ((const char *) V->data + iv1 * V->nb[1]);
+            const float * g_d = (const float *) ((const char *) G->data + iv1 * G->nb[1]);
+            const float beta_val = *(const float *) ((const char *) Beta->data + iv1 * Beta->nb[1]);
+
+            float * s_out = state_out_base + (iv1 * S_v + j) * S_v;
+            const float * s_in = state_in_base + (iv1 * S_v + j) * S_v;
+            memcpy(s_out, s_in, S_v * sizeof(float));
+
+            ggml_vec_scale_f32(S_v, s_out, expf(g_d[0]));
+
+            float sum = 0.0f;
+            ggml_vec_dot_f32(S_v, &sum, 0, s_out, 0, k_d, 0, 1);
+            const float delta = (v_d[j] - sum) * beta_val;
+            ggml_vec_mad_f32(S_v, s_out, k_d, delta);
+
+            ggml_vec_dot_f32(S_v, &sum, 0, s_out, 0, q_d, 0, 1);
+            attn_out_base[iv1 * S_v + j] = sum * scale;
+        }
+        return true;
+    }
+}
+
+template <typename T>
+static void ggml_compute_forward_gated_delta_net_t(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+
+    ggml_tensor * V = dst->src[2];
+    int64_t nr = V->ne[1] * V->ne[3];
+
+    // sw64-numa-replica: parallelize single-token F32 decode over (head, state row).
+    // The default path assigns one whole head (S_v x S_v state) per thread, so
+    // with 32 heads only 32 of 128 threads work.  For n_tokens == 1, K == 1 and
+    // no replay, every state row is independent.
+    if (ggml_compute_forward_gated_delta_net_try_fast<T>(params, dst, nullptr)) {
+        return;
     }
 
     // disable for NUMA
@@ -11759,6 +11822,20 @@ void ggml_compute_forward_gated_delta_net(
                 GGML_ABORT("fatal error");
             }
     }
+}
+
+// Fused GATED_DELTA_NET + following CPY(new_state -> cache_s):
+// write the new state rows directly into the cache destination, avoiding the
+// intermediate new_state write/read and the extra CPY node/barrier.
+bool ggml_compute_forward_gated_delta_net_fused_cpy(
+        const ggml_compute_params * params,
+        ggml_tensor * dst,
+        float * state_dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    if (!src0 || src0->type != GGML_TYPE_F32 || !state_dst) {
+        return false;
+    }
+    return ggml_compute_forward_gated_delta_net_try_fast<float>(params, dst, state_dst);
 }
 
 
