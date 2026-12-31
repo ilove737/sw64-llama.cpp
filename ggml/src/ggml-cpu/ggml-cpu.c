@@ -3464,6 +3464,37 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     GGML_PRINT_DEBUG("thread #%d compute-start cplan %p last-graph %d\n", state->ith, (const void *)cplan, state->last_graph);
 #endif
 
+    /* sw64-numa-replica: one-shot graph dump (GGML_GRAPH_DUMP=<path>) */
+    if (state->ith == 0 && cgraph->n_nodes > 100) {
+        static int g_graph_dump_done = 0;
+        const char * gd = getenv("GGML_GRAPH_DUMP");
+        if (gd && gd[0] && !g_graph_dump_done) {
+            g_graph_dump_done = 1;
+            FILE * fp = fopen(gd, "w");
+            if (fp) {
+                fprintf(fp, "# n_nodes=%d n_leafs=%d\n", cgraph->n_nodes, cgraph->n_leafs);
+                for (int i = 0; i < cgraph->n_nodes; i++) {
+                    struct ggml_tensor * t = cgraph->nodes[i];
+                    fprintf(fp, "%d %s name=%s ne=[%lld,%lld,%lld,%lld] type=%s nb=[%zu,%zu,%zu,%zu] bytes=%zu flags=0x%x",
+                        i, ggml_op_name(t->op), t->name[0] ? t->name : "-",
+                        (long long)t->ne[0], (long long)t->ne[1], (long long)t->ne[2], (long long)t->ne[3],
+                        ggml_type_name(t->type),
+                        (size_t)t->nb[0], (size_t)t->nb[1], (size_t)t->nb[2], (size_t)t->nb[3],
+                        ggml_nbytes(t), (unsigned)t->flags);
+                    for (int s = 0; s < GGML_MAX_SRC; s++) {
+                        if (t->src[s]) {
+                            struct ggml_tensor * x = t->src[s];
+                            fprintf(fp, " src%d=%s/%s/[%lld,%lld,%lld,%lld]", s, ggml_op_name(x->op), x->name[0] ? x->name : "-",
+                                (long long)x->ne[0], (long long)x->ne[1], (long long)x->ne[2], (long long)x->ne[3]);
+                        }
+                    }
+                    fprintf(fp, "\n");
+                }
+                fclose(fp);
+            }
+        }
+    }
+
     for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
         struct ggml_tensor * node = cgraph->nodes[node_n];
 
