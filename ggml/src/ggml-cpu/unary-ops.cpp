@@ -102,9 +102,21 @@ static inline void vec_unary_op(int64_t n, dst_t * y, const src0_t * x) {
     constexpr auto src0_to_f32 = type_conversion_table<src0_t>::to_f32;
     constexpr auto f32_to_dst  = type_conversion_table<dst_t >::from_f32;
 
-    for (int i = 0; i < n; i++) {
+    for (int64_t i = 0; i < n; i++) {
         y[i] = f32_to_dst(op(src0_to_f32(x[i])));
     }
+}
+
+// sw64-numa-replica: element-level split for small-row-count tensors.
+// Row-level threading leaves most threads idle for decode-shaped tensors
+// (e.g. [8192,1,1,1]); split the packed element range instead when contiguous.
+template <typename src0_t, typename dst_t>
+static inline void get_flat_range(int64_t n, int nth, int ith, int64_t & k0, int64_t & k1) {
+    const int64_t block = (sizeof(src0_t) >= 4 && sizeof(dst_t) >= 4) ? 16 : 32;
+    const int64_t nblocks = (n + block - 1) / block;
+    const int64_t per = (nblocks + nth - 1) / nth;
+    k0 = MIN(n, (int64_t) per * ith * block);
+    k1 = MIN(n, k0 + per * block);
 }
 
 template <float (*op)(float), typename src0_t, typename dst_t>
@@ -117,6 +129,15 @@ static void apply_unary_op(const ggml_compute_params * params, ggml_tensor * dst
 
     GGML_ASSERT( nb0 == sizeof(dst_t));
     GGML_ASSERT(nb00 == sizeof(src0_t));
+
+    if (ggml_is_contiguous(src0) && ggml_is_contiguous(dst)) {
+        int64_t k0 = 0, k1 = 0;
+        get_flat_range<src0_t, dst_t>(ggml_nelements(dst), params->nth, params->ith, k0, k1);
+        if (k0 < k1) {
+            vec_unary_op<op>(k1 - k0, (dst_t *) dst->data + k0, (const src0_t *) src0->data + k0);
+        }
+        return;
+    }
 
     const auto [ir0, ir1] = get_thread_range(params, src0);
 
@@ -181,7 +202,7 @@ static inline void vec_unary_op_functor(int64_t n, dst_t * y, const src0_t * x, 
     constexpr auto src0_to_f32 = type_conversion_table<src0_t>::to_f32;
     constexpr auto f32_to_dst  = type_conversion_table<dst_t >::from_f32;
 
-    for (int i = 0; i < n; i++) {
+    for (int64_t i = 0; i < n; i++) {
         y[i] = f32_to_dst(op(src0_to_f32(x[i])));
     }
 }
@@ -197,6 +218,15 @@ static void apply_unary_op_functor(const ggml_compute_params * params, ggml_tens
 
     GGML_ASSERT( nb0 == sizeof(dst_t));
     GGML_ASSERT(nb00 == sizeof(src0_t));
+
+    if (ggml_is_contiguous(src0) && ggml_is_contiguous(dst)) {
+        int64_t k0 = 0, k1 = 0;
+        get_flat_range<src0_t, dst_t>(ggml_nelements(dst), params->nth, params->ith, k0, k1);
+        if (k0 < k1) {
+            vec_unary_op_functor(k1 - k0, (dst_t *) dst->data + k0, (const src0_t *) src0->data + k0, op);
+        }
+        return;
+    }
 
     const auto [ir0, ir1] = get_thread_range(params, src0);
 

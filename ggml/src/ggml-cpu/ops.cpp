@@ -2609,6 +2609,22 @@ static void ggml_compute_forward_silu_f32(
     GGML_TENSOR_LOCALS(int64_t, ne,  dst,  ne)
     GGML_TENSOR_LOCALS(size_t,  nb,  dst,  nb)
 
+    // sw64-numa-replica: flattened element split for contiguous tensors
+    if (ggml_is_contiguous(src0) && ggml_is_contiguous(dst)) {
+        const int64_t n = ggml_nelements(dst);
+        const int64_t block = 16;
+        const int64_t nblocks = (n + block - 1) / block;
+        const int64_t per = (nblocks + params->nth - 1) / params->nth;
+        const int64_t k0 = MIN(n, (int64_t) per * params->ith * block);
+        const int64_t k1 = MIN(n, k0 + per * block);
+        if (k0 < k1) {
+            ggml_vec_silu_f32((int) (k1 - k0),
+                (float *) dst->data + k0,
+                (const float *) src0->data + k0);
+        }
+        return;
+    }
+
     const int ith = params->ith;
     const int nth = params->nth;
 
@@ -3414,6 +3430,23 @@ static void ggml_compute_forward_swiglu_f32(
     if (src1) {
         GGML_ASSERT(ggml_is_contiguous_1(src1));
         GGML_ASSERT(src0->type == src1->type);
+    }
+
+    // sw64-numa-replica: flattened element split for contiguous two-input swiglu
+    if (src1 && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
+        const int64_t n = ggml_nelements(dst);
+        const int64_t block = 16;
+        const int64_t nblocks = (n + block - 1) / block;
+        const int64_t per = (nblocks + params->nth - 1) / params->nth;
+        const int64_t k0 = MIN(n, (int64_t) per * params->ith * block);
+        const int64_t k1 = MIN(n, k0 + per * block);
+        if (k0 < k1) {
+            ggml_vec_swiglu_f32((int) (k1 - k0),
+                (float *) dst->data + k0,
+                (const float *) src0->data + k0,
+                (const float *) src1->data + k0);
+        }
+        return;
     }
 
     const int ith = params->ith;
@@ -5091,6 +5124,30 @@ static void ggml_compute_forward_scale_f32(
 
     memcpy(&s, (float *) dst->op_params + 0, sizeof(float));
     memcpy(&b, (float *) dst->op_params + 1, sizeof(float));
+
+    // sw64-numa-replica: flattened element split for contiguous tensors
+    if (ggml_is_contiguous(src0) && ggml_is_contiguous(dst)) {
+        const int64_t n = ggml_nelements(dst);
+        const int64_t block = 16;
+        const int64_t nblocks = (n + block - 1) / block;
+        const int64_t per = (nblocks + params->nth - 1) / params->nth;
+        const int64_t k0 = MIN(n, (int64_t) per * params->ith * block);
+        const int64_t k1 = MIN(n, k0 + per * block);
+        if (k0 < k1) {
+            float * y = (float *) dst->data + k0;
+            const float * x = (const float *) src0->data + k0;
+            const int len = (int) (k1 - k0);
+            if (b == 0.0f) {
+                if (dst->data != src0->data) {
+                    memcpy(y, x, (size_t) len * sizeof(float));
+                }
+                ggml_vec_scale_f32(len, y, s);
+            } else {
+                ggml_vec_mad1_f32(len, y, x, s, b);
+            }
+        }
+        return;
+    }
 
     const int ith = params->ith;
     const int nth = params->nth;
@@ -11529,6 +11586,69 @@ static void ggml_compute_forward_gated_delta_net_t(
 
     ggml_tensor * V = dst->src[2];
     int64_t nr = V->ne[1] * V->ne[3];
+
+    // sw64-numa-replica: parallelize single-token F32 decode over (head, state row).
+    // The default path assigns one whole head (S_v x S_v state) per thread, so
+    // with 32 heads only 32 of 128 threads work.  For n_tokens == 1, K == 1 and
+    // no replay, every state row is independent.
+    if constexpr (std::is_same_v<T, float>) {
+        ggml_tensor * Q = dst->src[0];
+        ggml_tensor * Kt = dst->src[1];
+        ggml_tensor * G = dst->src[3];
+        ggml_tensor * Beta = dst->src[4];
+        ggml_tensor * State = dst->src[5];
+        const ggml_tensor * src_pk = dst->src[6];
+
+        const int64_t S_v = V->ne[0];
+        const int64_t H = V->ne[1];
+        const int64_t n_tokens = V->ne[2];
+        const int64_t n_seqs = V->ne[3];
+        const int64_t K = ggml_get_op_params_i32(dst, 0);
+        const bool kda = (G->ne[0] == S_v);
+
+        if (!kda && !src_pk && K == 1 && n_tokens == 1 && n_seqs == 1 &&
+                ggml_is_contiguous_rows(Q) && ggml_is_contiguous_rows(Kt) &&
+                ggml_is_contiguous_rows(V) && ggml_is_contiguous(G) &&
+                ggml_is_contiguous(Beta) && ggml_is_contiguous(State)) {
+            const int64_t neq1 = Q->ne[1];
+            const int64_t nek1 = Kt->ne[1];
+            const float * state_in_base = (const float *) State->data;
+            float * attn_out_base = (float *) dst->data;
+            float * state_out_base = attn_out_base + S_v * H;
+            const float scale = 1.0f / sqrtf((float) S_v);
+            const int64_t total = H * S_v;
+            const int64_t nth = params->nth;
+            const int64_t ith = params->ith;
+
+            for (int64_t t = ith; t < total; t += nth) {
+                const int64_t iv1 = t / S_v;
+                const int64_t j   = t % S_v;
+                const int64_t iq1 = iv1 % neq1;
+                const int64_t ik1 = iv1 % nek1;
+
+                const float * q_d = (const float *) ((const char *) Q->data + iq1 * Q->nb[1]);
+                const float * k_d = (const float *) ((const char *) Kt->data + ik1 * Kt->nb[1]);
+                const float * v_d = (const float *) ((const char *) V->data + iv1 * V->nb[1]);
+                const float * g_d = (const float *) ((const char *) G->data + iv1 * G->nb[1]);
+                const float beta_val = *(const float *) ((const char *) Beta->data + iv1 * Beta->nb[1]);
+
+                float * s_out = state_out_base + (iv1 * S_v + j) * S_v;
+                const float * s_in = state_in_base + (iv1 * S_v + j) * S_v;
+                memcpy(s_out, s_in, S_v * sizeof(float));
+
+                ggml_vec_scale_f32(S_v, s_out, expf(g_d[0]));
+
+                float sum = 0.0f;
+                ggml_vec_dot_f32(S_v, &sum, 0, s_out, 0, k_d, 0, 1);
+                const float delta = (v_d[j] - sum) * beta_val;
+                ggml_vec_mad_f32(S_v, s_out, k_d, delta);
+
+                ggml_vec_dot_f32(S_v, &sum, 0, s_out, 0, q_d, 0, 1);
+                attn_out_base[iv1 * S_v + j] = sum * scale;
+            }
+            return;
+        }
+    }
 
     // disable for NUMA
     const bool disable_chunking = ggml_is_numa();

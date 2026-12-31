@@ -58,6 +58,70 @@ static void apply_binary_op(const ggml_compute_params * params, ggml_tensor * ds
     GGML_ASSERT( nb0 == sizeof(dst_t));
     GGML_ASSERT(nb00 == sizeof(src0_t));
 
+    // sw64-numa-replica: flattened element split for contiguous tensors
+    // (decode-shaped tensors have few rows, e.g. [2048,1,1,1]).
+    if (ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
+        const int64_t n = ggml_nelements(dst);
+        const int64_t block = (sizeof(src0_t) >= 4 && sizeof(src1_t) >= 4 && sizeof(dst_t) >= 4) ? 16 : 32;
+        const int64_t nblocks = (n + block - 1) / block;
+        const int64_t per = (nblocks + params->nth - 1) / params->nth;
+        const int64_t k0 = MIN(n, (int64_t) per * params->ith * block);
+        const int64_t k1 = MIN(n, k0 + per * block);
+        if (k0 >= k1) {
+            return;
+        }
+        if (ggml_are_same_shape(src1, src0)) {
+            vec_binary_op_contiguous<op>(k1 - k0,
+                (dst_t *) dst->data + k0,
+                (const src0_t *) src0->data + k0,
+                (const src1_t *) src1->data + k0);
+            return;
+        }
+        int64_t pos = k0;
+        while (pos < k1) {
+            const int64_t row = pos / ne00;
+            const int64_t col = pos - row * ne00;
+            const int64_t i1 = row % ne01;
+            const int64_t i2 = (row / ne01) % ne02;
+            const int64_t i3 = row / (ne01 * ne02);
+            const int64_t j1 = i1 % ne11;
+            const int64_t j2 = i2 % ne12;
+            const int64_t j3 = i3 % ne13;
+            const int64_t src1_row = ((j3 * ne12 + j2) * ne11 + j1) * ne10;
+            int64_t take = MIN(k1 - pos, ne00 - col);
+            if (ne10 == ne00) {
+                vec_binary_op_contiguous<op>(take,
+                    (dst_t *) dst->data + pos,
+                    (const src0_t *) src0->data + pos,
+                    (const src1_t *) src1->data + src1_row + col);
+                pos += take;
+            } else if (ne10 == 1) {
+                const float yf = type_conversion_table<src1_t>::to_f32(
+                    ((const src1_t *) src1->data)[src1_row]);
+                dst_t * dp = (dst_t *) dst->data;
+                const src0_t * xp = (const src0_t *) src0->data;
+                for (int64_t k = 0; k < take; ++k) {
+                    dp[pos + k] = type_conversion_table<dst_t>::from_f32(
+                        op(type_conversion_table<src0_t>::to_f32(xp[pos + k]), yf));
+                }
+                pos += take;
+            } else {
+                int64_t c = col;
+                while (take > 0) {
+                    const int64_t seg = MIN(take, ne10 - (c % ne10));
+                    vec_binary_op_contiguous<op>(seg,
+                        (dst_t *) dst->data + pos,
+                        (const src0_t *) src0->data + pos,
+                        (const src1_t *) src1->data + src1_row + (c % ne10));
+                    pos += seg;
+                    c += seg;
+                    take -= seg;
+                }
+            }
+        }
+        return;
+    }
+
     const auto [ir0, ir1] = get_thread_range(params, src0);
     const bool is_src1_contiguous_rows = ggml_is_contiguous_rows(src1);
 
