@@ -407,8 +407,15 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
     },
     [GGML_TYPE_BF16] = {
         .from_float               = (ggml_from_float_t) ggml_cpu_fp32_to_bf16,
+#if defined(__sw_64__) && defined(__sw_64_sw8a__)
+        // SW8A: activations are F32 already; consume them directly instead of
+        // round-tripping through BF16 (saves conversion + work buffer + barrier).
+        .vec_dot                  = (ggml_vec_dot_t) ggml_vec_dot_bf16_f32,
+        .vec_dot_type             = GGML_TYPE_F32,
+#else
         .vec_dot                  = (ggml_vec_dot_t) ggml_vec_dot_bf16,
         .vec_dot_type             = GGML_TYPE_BF16,
+#endif
         .nrows                    = 1,
     },
     [GGML_TYPE_TQ1_0] = {
@@ -1064,7 +1071,6 @@ void ggml_barrier(struct ggml_threadpool * tp) {
                     }
                 }
                 if (l_ == 0) {
-                    long long pb_ = atomic_load_explicit(&nb_->passed.v, memory_order_relaxed);
                     long long arr_ = atomic_fetch_add_explicit(&nb_->arrive.v, 1, memory_order_acq_rel);
                     if (arr_ == 7) {
                         atomic_store_explicit(&nb_->arrive.v, 0, memory_order_relaxed);
@@ -1078,13 +1084,16 @@ void ggml_barrier(struct ggml_threadpool * tp) {
                                 ggml_thread_cpu_relax();
                             }
                         }
-                        atomic_fetch_add_explicit(&nb_->passed.v, 1, memory_order_release);
+                        // the last group leader releases all local groups directly:
+                        // avoids 7 leaders spinning on a shared "passed" cache line
+                        for (int g2_ = 0; g2_ < 8; g2_++) {
+                            atomic_store_explicit(&nb_->grel[g2_].v, s_, memory_order_release);
+                        }
                     } else {
-                        while (atomic_load_explicit(&nb_->passed.v, memory_order_acquire) == pb_) {
+                        while (atomic_load_explicit(&nb_->grel[g_].v, memory_order_acquire) < s_) {
                             ggml_thread_cpu_relax();
                         }
                     }
-                    atomic_store_explicit(&nb_->grel[g_].v, s_, memory_order_release);
                 } else {
                     while (atomic_load_explicit(&nb_->grel[g_].v, memory_order_acquire) < s_) {
                         ggml_thread_cpu_relax();
@@ -2022,12 +2031,14 @@ UseGgmlGemm1:;
     #endif
     }
 
-    if (ith == 0) {
-        // Every thread starts at ith, so the first unprocessed chunk is nth.  This save a bit of coordination right at the start.
-        atomic_store_explicit(&params->threadpool->current_chunk, nth, memory_order_relaxed);
+    if (src1->type != vec_dot_type) {
+        // conversion wrote params->wdata: synchronize before any thread reads it
+        if (ith == 0) {
+            // Every thread starts at ith, so the first unprocessed chunk is nth.  This save a bit of coordination right at the start.
+            atomic_store_explicit(&params->threadpool->current_chunk, nth, memory_order_relaxed);
+        }
+        ggml_barrier(params->threadpool);
     }
-
-    ggml_barrier(params->threadpool);
 
 #if GGML_USE_LLAMAFILE
     if (!params->use_ref && src1->type != vec_dot_type) {
@@ -2091,6 +2102,15 @@ UseGgmlGemm2:;
     const int64_t dr0 = GGML_PAD((nr0 + nchunk0 - 1) / nchunk0, vec_dot_num_rows);
     const int64_t dr1 = GGML_PAD((nr1 + nchunk1 - 1) / nchunk1, vec_dot_num_rows);
 
+    // Without src1 conversion and with one chunk per thread there is no shared
+    // state to synchronize: skip the internal barrier entirely.
+    if (src1->type == vec_dot_type && nchunk0 * nchunk1 > nth) {
+        if (ith == 0) {
+            atomic_store_explicit(&params->threadpool->current_chunk, nth, memory_order_relaxed);
+        }
+        ggml_barrier(params->threadpool);
+    }
+
     // The first chunk comes from our thread_id, the rest will get auto-assigned.
     int current_chunk = ith;
 
@@ -2098,11 +2118,21 @@ UseGgmlGemm2:;
         const int64_t ith0 = current_chunk % nchunk0;
         const int64_t ith1 = current_chunk / nchunk0;
 
-        const int64_t ir0_start = dr0 * ith0;
-        const int64_t ir0_end = MIN(ir0_start + dr0, nr0);
-
-        const int64_t ir1_start = dr1 * ith1;
-        const int64_t ir1_end = MIN(ir1_start + dr1, nr1);
+        int64_t ir0_start, ir0_end, ir1_start, ir1_end;
+        if (vec_dot_num_rows == 1) {
+            // balanced split: distribute the remainder rows evenly instead of
+            // giving ceil() rows to the first chunks and none to the tail
+            // (e.g. nr0=260, nth=128: 4 threads get 3 rows, the rest 2).
+            ir0_start = (nr0 * ith0) / nchunk0;
+            ir0_end   = (nr0 * (ith0 + 1)) / nchunk0;
+            ir1_start = (nr1 * ith1) / nchunk1;
+            ir1_end   = (nr1 * (ith1 + 1)) / nchunk1;
+        } else {
+            ir0_start = dr0 * ith0;
+            ir0_end   = MIN(ir0_start + dr0, nr0);
+            ir1_start = dr1 * ith1;
+            ir1_end   = MIN(ir1_start + dr1, nr1);
+        }
 
         // dot kernels can handle 1 row and col at a time, but mmla kernels can process 2 rows and cols
         int64_t num_rows_per_vec_dot = vec_dot_num_rows;

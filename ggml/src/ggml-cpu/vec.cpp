@@ -302,6 +302,45 @@ void ggml_vec_dot_f32(int n, float * GGML_RESTRICT s, size_t bs, const float * G
     *s = sumf;
 }
 
+// SW8A BF16 x F32 dot: weights are decoded with VFCVTHS, activations are
+// already F32 (skip the F32->BF16->F32 round-trip and its work buffer).
+void ggml_vec_dot_bf16_f32(int n, float * GGML_RESTRICT s, size_t bs, const ggml_bf16_t * GGML_RESTRICT x, size_t bx, const float * GGML_RESTRICT y, size_t by, int nrc) {
+    assert(nrc == 1);
+    GGML_UNUSED(nrc);
+    GGML_UNUSED(bx);
+    GGML_UNUSED(by);
+    GGML_UNUSED(bs);
+
+    int i = 0;
+    ggml_float sumf = 0.0;
+
+#if defined(__sw_64__) && defined(__sw_64_sw8a__)
+    if (n >= 16 && ((((uintptr_t) x) | ((uintptr_t) y)) & 31) == 0) {
+        ggml_sw64_enable_bf16();
+        floatv4 c0 = {0.0f, 0.0f, 0.0f, 0.0f};
+        floatv4 c1 = {0.0f, 0.0f, 0.0f, 0.0f};
+        floatv4 c2 = {0.0f, 0.0f, 0.0f, 0.0f};
+        floatv4 c3 = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (; i + 16 <= n; i += 16) {
+            const doublev4 va = *(const ggml_sw64_v256 *)(x + i);
+            const floatv4 b0 = *(const floatv4 *)(y + i + 0);
+            const floatv4 b1 = *(const floatv4 *)(y + i + 4);
+            const floatv4 b2 = *(const floatv4 *)(y + i + 8);
+            const floatv4 b3 = *(const floatv4 *)(y + i + 12);
+            c0 = simd_vmas(simd_vfcvths(va, 0), b0, c0);
+            c1 = simd_vmas(simd_vfcvths(va, 1), b1, c1);
+            c2 = simd_vmas(simd_vfcvths(va, 2), b2, c2);
+            c3 = simd_vmas(simd_vfcvths(va, 3), b3, c3);
+        }
+        sumf += (ggml_float) simd_vsums((c0 + c1) + (c2 + c3));
+    }
+#endif
+    for (; i < n; ++i) {
+        sumf += (ggml_float)(GGML_BF16_TO_FP32(x[i]) * y[i]);
+    }
+    *s = sumf;
+}
+
 void ggml_vec_dot_bf16(int n, float * GGML_RESTRICT s, size_t bs, ggml_bf16_t * GGML_RESTRICT x, size_t bx, ggml_bf16_t * GGML_RESTRICT y, size_t by, int nrc) {
     assert(nrc == 1);
     GGML_UNUSED(nrc);
