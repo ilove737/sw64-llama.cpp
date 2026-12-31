@@ -8867,6 +8867,12 @@ struct cmp_argsort {
     }
 };
 
+static inline uint32_t ggml_float_to_sortable_u32(float f) {
+    uint32_t u;
+    memcpy(&u, &f, sizeof(u));
+    return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+}
+
 static void ggml_compute_forward_argsort_f32(
     const ggml_compute_params * params,
     ggml_tensor * dst) {
@@ -8883,6 +8889,56 @@ static void ggml_compute_forward_argsort_f32(
     const int64_t nr = ggml_nrows(src0);
 
     ggml_sort_order order = (ggml_sort_order) ggml_get_op_params_i32(dst, 0);
+
+    // Fast path for small rows (e.g. MoE top-k over 256 experts): LSD radix sort
+    // on the monotonic float key, avoiding std::sort's indirect comparator.
+    if (ne0 <= 512) {
+        if (order != GGML_SORT_ORDER_ASC && order != GGML_SORT_ORDER_DESC) {
+            GGML_ABORT("invalid sort order");
+        }
+        const int n = (int) ne0;
+        for (int64_t i = ith; i < nr; i += nth) {
+            const float * src_data = (const float *) ((const char *) src0->data + i*nb01);
+            int32_t * dst_data = (int32_t *) ((char *) dst->data + i*nb1);
+            int32_t idx0[512], idx1[512];
+            uint32_t key0[512], key1[512];
+            uint32_t cnt[256];
+            int32_t * cur_idx = idx0;
+            int32_t * nxt_idx = idx1;
+            uint32_t * cur_key = key0;
+            uint32_t * nxt_key = key1;
+            for (int j = 0; j < n; ++j) {
+                cur_idx[j] = j;
+                uint32_t k = ggml_float_to_sortable_u32(src_data[j]);
+                if (order == GGML_SORT_ORDER_DESC) {
+                    k = ~k;
+                }
+                cur_key[j] = k;
+            }
+            for (int shift = 0; shift < 32; shift += 8) {
+                memset(cnt, 0, sizeof(cnt));
+                for (int j = 0; j < n; ++j) {
+                    cnt[(cur_key[j] >> shift) & 0xffu]++;
+                }
+                uint32_t sum = 0;
+                for (int d = 0; d < 256; ++d) {
+                    uint32_t c = cnt[d];
+                    cnt[d] = sum;
+                    sum += c;
+                }
+                for (int j = 0; j < n; ++j) {
+                    uint32_t d = (cur_key[j] >> shift) & 0xffu;
+                    uint32_t p = cnt[d]++;
+                    nxt_idx[p] = cur_idx[j];
+                    nxt_key[p] = cur_key[j];
+                }
+                int32_t * ti = cur_idx; cur_idx = nxt_idx; nxt_idx = ti;
+                uint32_t * tk = cur_key; cur_key = nxt_key; nxt_key = tk;
+            }
+            memcpy(dst_data, cur_idx, (size_t) n * sizeof(int32_t));
+        }
+        return;
+    }
 
     for (int64_t i = ith; i < nr; i += nth) {
         const float * src_data = (float *)((char *) src0->data + i*nb01);

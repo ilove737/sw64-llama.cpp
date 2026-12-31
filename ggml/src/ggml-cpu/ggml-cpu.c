@@ -3831,6 +3831,34 @@ struct ggml_cplan ggml_graph_plan(
 }
 
 
+// Fused chain of F32 element-wise ADDs with identical contiguous shapes:
+// out = src[0] + src[1] + ... + src[n_src-1], evaluated in the same order as
+// the unfused ADD chain (so results are bit-identical).
+static void ggml_compute_forward_add_chain_f32(
+        const struct ggml_compute_params * params,
+        struct ggml_tensor ** srcs,
+        int n_src,
+        struct ggml_tensor * dst) {
+    const int64_t n = ggml_nelements(dst);
+    const int64_t block = 16;
+    const int64_t nblocks = (n + block - 1) / block;
+    const int64_t per = (nblocks + params->nth - 1) / params->nth;
+    const int64_t k0 = MIN(n, (int64_t) per * params->ith * block);
+    const int64_t k1 = MIN(n, k0 + per * block);
+    if (k0 >= k1) {
+        return;
+    }
+    const int64_t len = k1 - k0;
+    float * out = (float *) dst->data + k0;
+    memcpy(out, (const float *) srcs[0]->data + k0, (size_t) len * sizeof(float));
+    for (int j = 1; j < n_src; ++j) {
+        const float * x = (const float *) srcs[j]->data + k0;
+        for (int64_t i = 0; i < len; ++i) {
+            out[i] += x[i];
+        }
+    }
+}
+
 // Try to fuse the current node with subsequent nodes for better performance.
 // Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied.
 static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_init(), read-only afterwards
@@ -3846,6 +3874,70 @@ static int ggml_cpu_try_fuse_ops(
     }
 
     struct ggml_tensor * node = cgraph->nodes[node_n];
+
+    if (node->op == GGML_OP_ADD) {
+        if (node->type == GGML_TYPE_F32 && ggml_is_contiguous(node) &&
+                node->src[0] && node->src[1] &&
+                node->src[0]->type == GGML_TYPE_F32 && node->src[1]->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(node->src[0]) && ggml_is_contiguous(node->src[1]) &&
+                ggml_are_same_shape(node->src[0], node) &&
+                ggml_are_same_shape(node->src[1], node)) {
+            struct ggml_tensor * srcs[32];
+            int n_src = 0;
+            srcs[n_src++] = node->src[0];
+            srcs[n_src++] = node->src[1];
+            struct ggml_tensor * prev = node;
+            int n_fused = 0;
+            int idx = node_n + 1;
+            while (idx < cgraph->n_nodes && n_src < 30) {
+                struct ggml_tensor * next = cgraph->nodes[idx];
+                if (next->op != GGML_OP_ADD) {
+                    break;
+                }
+                if ((next->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                    break;
+                }
+                if (!ggml_node_has_n_uses(cgraph, idx - 1, 1)) {
+                    break;
+                }
+                if (next->src[0] != prev && next->src[1] != prev) {
+                    break;
+                }
+                struct ggml_tensor * other = (next->src[0] == prev) ? next->src[1] : next->src[0];
+                if (!other || other == prev) {
+                    break;
+                }
+                if (next->type != GGML_TYPE_F32 || !ggml_is_contiguous(next) ||
+                        !ggml_are_same_shape(next, prev)) {
+                    break;
+                }
+                if (other->type != GGML_TYPE_F32 || !ggml_is_contiguous(other) ||
+                        !ggml_are_same_shape(other, next)) {
+                    break;
+                }
+                srcs[n_src++] = other;
+                prev = next;
+                ++n_fused;
+                ++idx;
+            }
+            if (n_fused > 0) {
+                struct ggml_tensor * dst = prev;
+                if (dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst)) {
+                    bool alias = false;
+                    for (int i = 0; i < n_src; ++i) {
+                        if (srcs[i]->data == dst->data) {
+                            alias = true;
+                            break;
+                        }
+                    }
+                    if (!alias) {
+                        ggml_compute_forward_add_chain_f32(params, srcs, n_src, dst);
+                        return n_fused;
+                    }
+                }
+            }
+        }
+    }
 
     if (node->op == GGML_OP_RMS_NORM) {
         // RMS_NORM + MUL fusion
@@ -3937,6 +4029,12 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         }
 
         if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            continue;
+        }
+
+        // zero-element nodes (e.g. empty cache-slice CPYs) compute nothing;
+        // skipping them also avoids a useless barrier
+        if (ggml_is_empty(node)) {
             continue;
         }
 
