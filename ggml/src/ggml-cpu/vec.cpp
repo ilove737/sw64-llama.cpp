@@ -341,6 +341,28 @@ void ggml_vec_dot_bf16_f32(int n, float * GGML_RESTRICT s, size_t bs, const ggml
         floatv4 c1 = {0.0f, 0.0f, 0.0f, 0.0f};
         floatv4 c2 = {0.0f, 0.0f, 0.0f, 0.0f};
         floatv4 c3 = {0.0f, 0.0f, 0.0f, 0.0f};
+        // Unroll by 2 chunks of 16 while keeping the exact per-accumulator
+        // accumulation order (same bitwise result as the 16-element loop).
+        for (; i + 32 <= n; i += 32) {
+            const doublev4 va0 = *(const ggml_sw64_v256 *)(x + i);
+            const doublev4 va1 = *(const ggml_sw64_v256 *)(x + i + 16);
+            const floatv4 b0 = *(const floatv4 *)(y + i + 0);
+            const floatv4 b1 = *(const floatv4 *)(y + i + 4);
+            const floatv4 b2 = *(const floatv4 *)(y + i + 8);
+            const floatv4 b3 = *(const floatv4 *)(y + i + 12);
+            const floatv4 b4 = *(const floatv4 *)(y + i + 16);
+            const floatv4 b5 = *(const floatv4 *)(y + i + 20);
+            const floatv4 b6 = *(const floatv4 *)(y + i + 24);
+            const floatv4 b7 = *(const floatv4 *)(y + i + 28);
+            c0 = simd_vmas(simd_vfcvths(va0, 0), b0, c0);
+            c1 = simd_vmas(simd_vfcvths(va0, 1), b1, c1);
+            c2 = simd_vmas(simd_vfcvths(va0, 2), b2, c2);
+            c3 = simd_vmas(simd_vfcvths(va0, 3), b3, c3);
+            c0 = simd_vmas(simd_vfcvths(va1, 0), b4, c0);
+            c1 = simd_vmas(simd_vfcvths(va1, 1), b5, c1);
+            c2 = simd_vmas(simd_vfcvths(va1, 2), b6, c2);
+            c3 = simd_vmas(simd_vfcvths(va1, 3), b7, c3);
+        }
         for (; i + 16 <= n; i += 16) {
             const doublev4 va = *(const ggml_sw64_v256 *)(x + i);
             const floatv4 b0 = *(const floatv4 *)(y + i + 0);
