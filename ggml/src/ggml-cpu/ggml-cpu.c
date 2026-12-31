@@ -43,6 +43,10 @@
 #include <omp.h>
 #endif
 
+#if defined(__gnu_linux__)
+#include <sys/mman.h>
+#endif
+
 #if defined(__ARM_FEATURE_SVE) || defined(__ARM_FEATURE_MATMUL_INT8)
 #undef GGML_USE_LLAMAFILE
 #endif
@@ -671,6 +675,351 @@ static inline void ggml_bprof_record(int ith, int nth, uint64_t seq, uint64_t t0
     }
 }
 
+/* ==== sw64-numa-replica: dual-NUMA replicated weight prototype ====
+ * Enabled with GGML_NUMA_REPLICA=1. Requires 128 OpenMP threads spread 64/64 on
+ * two NUMA nodes (e.g. GOMP_CPU_AFFINITY=0-127 on WX-H8000: 0-63 node0, 64-127 node1).
+ *
+ * On the first graph compute that contains the model weights, all unique
+ * MUL_MAT / MUL_MAT_ID src0 weight tensors (static leaves named "weight") are
+ * copied into two physical arenas:
+ *   arena0: first-touched by node0 threads (local node0 DRAM)
+ *   arena1: first-touched by node1 threads (local node1 DRAM)
+ * Matmul kernels query ggml_numa_replica_src0(tensor) which returns the calling
+ * thread's node-local copy. All other tensors (activations, KV, embeddings) stay
+ * shared, so no activation allgather is needed in this shared-memory prototype.
+ *
+ * Barriers: per-node 8x8 butterfly + 2-leader cross-node handshake; per-node
+ * barrier structures are first-touched by a thread on that node.
+ */
+#if defined(GGML_USE_OPENMP) && defined(__gnu_linux__)
+
+#define GGML_NR_MAX_TENSORS 1024
+#define GGML_NR_HASH_SIZE   4096
+
+struct ggml_nr_entry {
+    const struct ggml_tensor * t;
+    size_t off;
+    size_t size;
+};
+
+typedef struct {
+    _Atomic long long v;
+    char pad[56];
+} ggml_nr_line;
+
+typedef struct {
+    ggml_nr_line flag[64];
+    ggml_nr_line grel[8];
+    ggml_nr_line arrive;
+    ggml_nr_line passed;
+} __attribute__((aligned(4096))) ggml_nr_node_bar;
+
+static int      g_nr_enabled = 0;
+static int      g_nr_active = 0;
+static _Atomic int g_nr_done = 0;
+static _Atomic int g_nr_try_ok = 0;
+static _Atomic int g_nr_mismatch = 0;
+
+static struct ggml_nr_entry g_nr_entries[GGML_NR_MAX_TENSORS];
+static int    g_nr_n = 0;
+static int    g_nr_hash[GGML_NR_HASH_SIZE];
+static char * g_nr_arena[2] = { NULL, NULL };
+static size_t g_nr_arena_size = 0;
+static ggml_nr_node_bar * g_nr_nb[2] = { NULL, NULL };
+static ggml_nr_line * g_nr_gen = NULL;
+static ggml_nr_line * g_nr_cnt = NULL;
+static int8_t g_nr_cpu_node[512];
+static int    g_nr_cpu_max = 0;
+static double g_nr_t0 = 0.0;
+
+static _Thread_local int g_nr_tls_node = -1;
+
+__attribute__((constructor))
+static void ggml_nr_env_init(void) {
+    const char * e = getenv("GGML_NUMA_REPLICA");
+    g_nr_enabled = (e && *e && strcmp(e, "0") != 0) ? 1 : 0;
+    for (int i = 0; i < 512; i++) {
+        g_nr_cpu_node[i] = -1;
+    }
+}
+
+static double ggml_nr_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double) ts.tv_sec + 1e-9 * (double) ts.tv_nsec;
+}
+
+static void ggml_nr_load_topology(void) {
+    for (int i = 0; i < 512; i++) {
+        g_nr_cpu_node[i] = -1;
+    }
+    for (int n = 0; n < 8; n++) {
+        char path[128];
+        snprintf(path, sizeof(path), "/sys/devices/system/node/node%d/cpulist", n);
+        FILE * f = fopen(path, "r");
+        if (!f) {
+            continue;
+        }
+        char buf[2048];
+        if (fgets(buf, sizeof(buf), f)) {
+            char * p = buf;
+            while (*p) {
+                while (*p == ' ' || *p == '\n' || *p == ',' || *p == '\t') {
+                    p++;
+                }
+                if (!*p) {
+                    break;
+                }
+                char * end = NULL;
+                long a = strtol(p, &end, 10);
+                if (end == p) {
+                    p++;
+                    continue;
+                }
+                long b = a;
+                if (*end == '-') {
+                    p = end + 1;
+                    b = strtol(p, &end, 10);
+                }
+                for (long c = a; c <= b && c < 512; c++) {
+                    if (c >= 0) {
+                        g_nr_cpu_node[c] = (int8_t) n;
+                        if (c + 1 > g_nr_cpu_max) {
+                            g_nr_cpu_max = (int) (c + 1);
+                        }
+                    }
+                }
+                p = end;
+            }
+        }
+        fclose(f);
+    }
+    for (int i = 0; i < 512; i++) {
+        if (g_nr_cpu_node[i] < 0) {
+            /* WX-H8000 fallback: 0-63 / 128-191 -> node0, 64-127 / 192-255 -> node1 */
+            g_nr_cpu_node[i] = (int8_t) ((i / 64) & 1);
+        }
+    }
+    g_nr_cpu_max = 512;
+}
+
+static inline int ggml_nr_my_node(void) {
+    int nd = g_nr_tls_node;
+    if (nd >= 0) {
+        return nd;
+    }
+    int cpu = sched_getcpu();
+    if (cpu >= 0 && cpu < 512 && g_nr_cpu_node[cpu] >= 0) {
+        nd = g_nr_cpu_node[cpu];
+    } else {
+        nd = 0;
+    }
+    if (nd < 0 || nd > 1) {
+        nd = 0;
+    }
+    g_nr_tls_node = nd;
+    return nd;
+}
+
+static inline const void * ggml_numa_replica_src0(const struct ggml_tensor * t) {
+    if (!g_nr_active) {
+        return t->data;
+    }
+    size_t h = (((uintptr_t) t) >> 4) & (GGML_NR_HASH_SIZE - 1);
+    for (;;) {
+        int idx = g_nr_hash[h];
+        if (idx < 0) {
+            return t->data;
+        }
+        if (g_nr_entries[idx].t == t) {
+            return g_nr_arena[ggml_nr_my_node()] + g_nr_entries[idx].off;
+        }
+        h = (h + 1) & (GGML_NR_HASH_SIZE - 1);
+    }
+}
+
+/* collective: called by all threads inside the omp parallel region of ggml_graph_compute */
+static void ggml_numa_replica_init_omp(int ith, int nth, const struct ggml_cgraph * cgraph) {
+    if (!g_nr_enabled || nth != 128) {
+        return;
+    }
+    if (atomic_load_explicit(&g_nr_done, memory_order_acquire)) {
+        return;
+    }
+
+    #pragma omp single
+    {
+        g_nr_t0 = ggml_nr_now();
+        ggml_nr_load_topology();
+
+        g_nr_n = 0;
+        g_nr_arena_size = 0;
+        int n_mm = 0, n_skipped = 0;
+        for (int i = 0; i < cgraph->n_nodes; i++) {
+            struct ggml_tensor * node = cgraph->nodes[i];
+            if (!node || (node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_MUL_MAT_ID)) {
+                continue;
+            }
+            n_mm++;
+            const struct ggml_tensor * s0 = node->src[0];
+            if (!s0 || !s0->data) {
+                n_skipped++;
+                continue;
+            }
+            int produced = 0;
+            for (int k = 0; k < cgraph->n_nodes; k++) {
+                if (cgraph->nodes[k] == s0) {
+                    produced = 1;
+                    break;
+                }
+            }
+            if (produced || !strstr(s0->name, "weight")) {
+                n_skipped++;
+                continue;
+            }
+            int seen = 0;
+            for (int k = 0; k < g_nr_n; k++) {
+                if (g_nr_entries[k].t == s0) {
+                    seen = 1;
+                    break;
+                }
+            }
+            if (seen) {
+                continue;
+            }
+            if (g_nr_n >= GGML_NR_MAX_TENSORS) {
+                fprintf(stderr, "[numa-replica] WARNING: tensor table full (%d)\n", GGML_NR_MAX_TENSORS);
+                break;
+            }
+            size_t sz = ggml_nbytes(s0);
+            g_nr_entries[g_nr_n].t    = s0;
+            g_nr_entries[g_nr_n].off  = g_nr_arena_size;
+            g_nr_entries[g_nr_n].size = sz;
+            g_nr_arena_size += (sz + 4095) & ~(size_t) 4095;
+            g_nr_n++;
+        }
+        g_nr_arena_size = (g_nr_arena_size + (2u << 20) - 1) & ~(size_t) ((2u << 20) - 1);
+
+        int ok = (g_nr_n >= 64 && g_nr_arena_size > 0);
+        atomic_store_explicit(&g_nr_try_ok, ok, memory_order_relaxed);
+        atomic_store_explicit(&g_nr_mismatch, 0, memory_order_relaxed);
+
+        if (ok) {
+            g_nr_arena[0] = mmap(NULL, g_nr_arena_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            g_nr_arena[1] = mmap(NULL, g_nr_arena_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (g_nr_arena[0] == MAP_FAILED || g_nr_arena[1] == MAP_FAILED) {
+                fprintf(stderr, "[numa-replica] ERROR: mmap arena failed (size=%.2f GiB)\n",
+                        (double) g_nr_arena_size / (1024.0 * 1024.0 * 1024.0));
+                if (g_nr_arena[0] != MAP_FAILED && g_nr_arena[0]) munmap(g_nr_arena[0], g_nr_arena_size);
+                if (g_nr_arena[1] != MAP_FAILED && g_nr_arena[1]) munmap(g_nr_arena[1], g_nr_arena_size);
+                g_nr_arena[0] = g_nr_arena[1] = NULL;
+                ok = 0;
+            }
+        }
+
+        if (ok) {
+            for (int i = 0; i < GGML_NR_HASH_SIZE; i++) {
+                g_nr_hash[i] = -1;
+            }
+            for (int k = 0; k < g_nr_n; k++) {
+                size_t h = (((uintptr_t) g_nr_entries[k].t) >> 4) & (GGML_NR_HASH_SIZE - 1);
+                while (g_nr_hash[h] >= 0) {
+                    h = (h + 1) & (GGML_NR_HASH_SIZE - 1);
+                }
+                g_nr_hash[h] = k;
+            }
+            if (posix_memalign((void **) &g_nr_nb[0], 4096, sizeof(ggml_nr_node_bar)) ||
+                posix_memalign((void **) &g_nr_nb[1], 4096, sizeof(ggml_nr_node_bar)) ||
+                posix_memalign((void **) &g_nr_gen,    4096, sizeof(ggml_nr_line)) ||
+                posix_memalign((void **) &g_nr_cnt,    4096, sizeof(ggml_nr_line))) {
+                fprintf(stderr, "[numa-replica] ERROR: posix_memalign barrier failed\n");
+                ok = 0;
+                g_nr_n = 0;
+            }
+        }
+        if (!ok) {
+            fprintf(stderr, "[numa-replica] disabled (n_mm=%d entries=%d skipped=%d)\n", n_mm, g_nr_n, n_skipped);
+            g_nr_enabled = 0;
+        }
+        atomic_store_explicit(&g_nr_try_ok, ok, memory_order_release);
+    }
+
+    if (!atomic_load_explicit(&g_nr_try_ok, memory_order_acquire)) {
+        /* nothing replicated; mark done so we do not repeat on every graph */
+        #pragma omp single
+        {
+            atomic_store_explicit(&g_nr_done, 1, memory_order_release);
+        }
+        return;
+    }
+
+    /* first-touch barrier structures on their own node */
+    if (ith == 0 && g_nr_nb[0]) {
+        memset(g_nr_nb[0], 0, sizeof(ggml_nr_node_bar));
+        memset(g_nr_gen, 0, sizeof(ggml_nr_line));
+        memset(g_nr_cnt, 0, sizeof(ggml_nr_line));
+    }
+    if (ith == 64 && g_nr_nb[1]) {
+        memset(g_nr_nb[1], 0, sizeof(ggml_nr_node_bar));
+    }
+
+    int my_node = ggml_nr_my_node();
+    int expect  = ith >> 6;
+    if (my_node != expect) {
+        atomic_fetch_add_explicit(&g_nr_mismatch, 1, memory_order_relaxed);
+    }
+    #pragma omp barrier
+
+    /* parallel copy: node0's 64 threads fill arena0, node1's 64 threads fill arena1.
+     * Every page of each arena is first-touched by a thread on the destination node. */
+    {
+        char * dst = g_nr_arena[expect];
+        int loc = ith & 63;
+        const char * src_base = NULL;
+        for (int k = 0; k < g_nr_n; k++) {
+            const struct ggml_nr_entry * e = &g_nr_entries[k];
+            src_base = (const char *) e->t->data;
+            size_t chunk = (((e->size + 63) / 64) + 63) & ~(size_t) 63;
+            size_t off = (size_t) loc * chunk;
+            if (off < e->size) {
+                size_t len = e->size - off;
+                if (len > chunk) {
+                    len = chunk;
+                }
+                memcpy(dst + e->off + off, src_base + off, len);
+            }
+        }
+    }
+    #pragma omp barrier
+
+    #pragma omp single
+    {
+        g_nr_active = 1;
+        double t1 = ggml_nr_now();
+        int mism = atomic_load_explicit(&g_nr_mismatch, memory_order_relaxed);
+        fprintf(stderr,
+                "[numa-replica] init tensors=%d size=%.2f GiB x2 copy=%.2fs topo_mismatch=%d "
+                "arena0=%p arena1=%p\n",
+                g_nr_n, (double) g_nr_arena_size / (1024.0 * 1024.0 * 1024.0), t1 - g_nr_t0, mism,
+                (void *) g_nr_arena[0], (void *) g_nr_arena[1]);
+        atomic_store_explicit(&g_nr_done, 1, memory_order_release);
+    }
+}
+
+#else /* !(GGML_USE_OPENMP && __gnu_linux__) */
+
+static inline const void * ggml_numa_replica_src0(const struct ggml_tensor * t) {
+    return t->data;
+}
+
+static void ggml_numa_replica_init_omp(int ith, int nth, const struct ggml_cgraph * cgraph) {
+    (void) ith;
+    (void) nth;
+    (void) cgraph;
+}
+
+#endif
+
 void ggml_barrier(struct ggml_threadpool * tp) {
     int n_threads = atomic_load_explicit(&tp->n_graph, memory_order_relaxed) & GGML_THREADPOOL_N_THREADS_MASK;
     if (n_threads == 1) {
@@ -697,30 +1046,78 @@ void ggml_barrier(struct ggml_threadpool * tp) {
             bprof_seq = g_bprof_seq_tls++;
         }
         if (n_threads % 8 == 0 && n_threads >= 8 && n_threads <= 128) {
-            long long s_ = ++gb_seq[ith_];
-            int g_ = ith_ >> 3, l_ = ith_ & 7;
-            for (int k_ = 0; k_ < 3; k_++) {
-                long long myc_ = atomic_fetch_add_explicit(&gb_flag[ith_].v, 1, memory_order_release) + 1;
-                int j_ = (g_ << 3) | (l_ ^ (1 << k_));
-                while (atomic_load_explicit(&gb_flag[j_].v, memory_order_acquire) < myc_) {
-                    ggml_thread_cpu_relax();
-                }
-            }
-            if (l_ == 0) {
-                long long pb_ = atomic_load_explicit(&gb_passed, memory_order_relaxed);
-                long long arr_ = atomic_fetch_add_explicit(&gb_arrive, 1, memory_order_acq_rel);
-                if (arr_ == ng_ - 1) {
-                    atomic_store_explicit(&gb_arrive, 0, memory_order_relaxed);
-                    atomic_fetch_add_explicit(&gb_passed, 1, memory_order_release);
-                } else {
-                    while (atomic_load_explicit(&gb_passed, memory_order_acquire) == pb_) {
+#if defined(GGML_USE_OPENMP) && defined(__gnu_linux__)
+            if (g_nr_active && n_threads == 128) {
+                /* dual-node butterfly + cross-node leader handshake */
+                int node_ = ith_ >> 6;
+                int loc_  = ith_ & 63;
+                int g_    = loc_ >> 3;
+                int l_    = loc_ & 7;
+                ggml_nr_node_bar * nb_ = g_nr_nb[node_];
+                static _Thread_local long long dual_seq_ = 0;
+                long long s_ = ++dual_seq_;
+                for (int k_ = 0; k_ < 3; k_++) {
+                    long long myc_ = atomic_fetch_add_explicit(&nb_->flag[loc_].v, 1, memory_order_release) + 1;
+                    int j_ = (g_ << 3) | (l_ ^ (1 << k_));
+                    while (atomic_load_explicit(&nb_->flag[j_].v, memory_order_acquire) < myc_) {
                         ggml_thread_cpu_relax();
                     }
                 }
-                atomic_store_explicit(&gb_grel[g_].v, s_, memory_order_release);
-            } else {
-                while (atomic_load_explicit(&gb_grel[g_].v, memory_order_acquire) < s_) {
-                    ggml_thread_cpu_relax();
+                if (l_ == 0) {
+                    long long pb_ = atomic_load_explicit(&nb_->passed.v, memory_order_relaxed);
+                    long long arr_ = atomic_fetch_add_explicit(&nb_->arrive.v, 1, memory_order_acq_rel);
+                    if (arr_ == 7) {
+                        atomic_store_explicit(&nb_->arrive.v, 0, memory_order_relaxed);
+                        long long gg_ = atomic_load_explicit(&g_nr_gen->v, memory_order_acquire);
+                        long long go_ = atomic_fetch_add_explicit(&g_nr_cnt->v, 1, memory_order_acq_rel);
+                        if (go_ == 1) {
+                            atomic_store_explicit(&g_nr_cnt->v, 0, memory_order_relaxed);
+                            atomic_fetch_add_explicit(&g_nr_gen->v, 1, memory_order_release);
+                        } else {
+                            while (atomic_load_explicit(&g_nr_gen->v, memory_order_acquire) == gg_) {
+                                ggml_thread_cpu_relax();
+                            }
+                        }
+                        atomic_fetch_add_explicit(&nb_->passed.v, 1, memory_order_release);
+                    } else {
+                        while (atomic_load_explicit(&nb_->passed.v, memory_order_acquire) == pb_) {
+                            ggml_thread_cpu_relax();
+                        }
+                    }
+                    atomic_store_explicit(&nb_->grel[g_].v, s_, memory_order_release);
+                } else {
+                    while (atomic_load_explicit(&nb_->grel[g_].v, memory_order_acquire) < s_) {
+                        ggml_thread_cpu_relax();
+                    }
+                }
+            } else
+#endif
+            {
+                long long s_ = ++gb_seq[ith_];
+                int g_ = ith_ >> 3, l_ = ith_ & 7;
+                for (int k_ = 0; k_ < 3; k_++) {
+                    long long myc_ = atomic_fetch_add_explicit(&gb_flag[ith_].v, 1, memory_order_release) + 1;
+                    int j_ = (g_ << 3) | (l_ ^ (1 << k_));
+                    while (atomic_load_explicit(&gb_flag[j_].v, memory_order_acquire) < myc_) {
+                        ggml_thread_cpu_relax();
+                    }
+                }
+                if (l_ == 0) {
+                    long long pb_ = atomic_load_explicit(&gb_passed, memory_order_relaxed);
+                    long long arr_ = atomic_fetch_add_explicit(&gb_arrive, 1, memory_order_acq_rel);
+                    if (arr_ == ng_ - 1) {
+                        atomic_store_explicit(&gb_arrive, 0, memory_order_relaxed);
+                        atomic_fetch_add_explicit(&gb_passed, 1, memory_order_release);
+                    } else {
+                        while (atomic_load_explicit(&gb_passed, memory_order_acquire) == pb_) {
+                            ggml_thread_cpu_relax();
+                        }
+                    }
+                    atomic_store_explicit(&gb_grel[g_].v, s_, memory_order_release);
+                } else {
+                    while (atomic_load_explicit(&gb_grel[g_].v, memory_order_acquire) < s_) {
+                        ggml_thread_cpu_relax();
+                    }
                 }
             }
         } else {
@@ -1384,6 +1781,9 @@ static void ggml_compute_forward_mul_mat_one_chunk(
     // 16 * 2, accounting for mmla kernels
     float tmp[32];
 
+    // sw64-numa-replica: use this thread's node-local weight replica (falls back to src0->data)
+    const char * src0_data = (const char *) ggml_numa_replica_src0(src0);
+
     const int64_t nr0_split = (ir0_end - ir0_start) / num_rows_per_vec_dot; // rows per stream
     const int64_t ir0_end_split = ir0_start + nr0_split;
     const int64_t blck_0_split = blck_0 / num_rows_per_vec_dot;
@@ -1403,7 +1803,7 @@ static void ggml_compute_forward_mul_mat_one_chunk(
                 const int64_t i2 = i12;
                 const int64_t i3 = i13;
 
-                const char * src0_row = (const char*)src0->data + (0 + i02 * nb02 + i03 * nb03);
+                const char * src0_row = src0_data + (0 + i02 * nb02 + i03 * nb03);
 
                 // desc: when src1 is not a contiguous memory block we have to calculate the offset using the strides
                 //       if it is, then we have either copied the data to params->wdata and made it contiguous or we are using
@@ -1557,7 +1957,7 @@ void ggml_compute_forward_mul_mat(
             for (int64_t i12 = 0; i12 < ne12; i12++)
                 if (!llamafile_sgemm(params,
                                      ne01, ne11, ne00/ggml_blck_size(src0->type),
-                                     (const char *)src0->data + i12/r2*nb02 + i13/r3*nb03,
+                                     (const char *)ggml_numa_replica_src0(src0) + i12/r2*nb02 + i13/r3*nb03,
                                      nb01/ggml_type_size(src0->type),
                                      (const char *)src1->data + i12*nb12 + i13*nb13,
                                      nb11/ggml_type_size(src1->type),
@@ -1638,7 +2038,7 @@ UseGgmlGemm1:;
             for (int64_t i12 = 0; i12 < ne12; i12++)
                 if (!llamafile_sgemm(params,
                                      ne01, ne11, ne00/ggml_blck_size(src0->type),
-                                     (const char *)src0->data + i12/r2*nb02 + i13/r3*nb03,
+                                     (const char *)ggml_numa_replica_src0(src0) + i12/r2*nb02 + i13/r3*nb03,
                                      nb01/ggml_type_size(src0->type),
                                      (const char *)wdata + (i12*ne11 + i13*ne12*ne11)*row_size,
                                      row_size/ggml_type_size(vec_dot_type),
@@ -1995,6 +2395,9 @@ static void ggml_compute_forward_mul_mat_id(
 
     ggml_barrier(params->threadpool);
 
+    // sw64-numa-replica: use this thread's node-local weight replica (falls back to src0->data)
+    const char * src0_data = (const char *) ggml_numa_replica_src0(src0);
+
     for (int cur_a = 0; cur_a < n_as; ++cur_a) {
         const int64_t cne1 = matrix_row_counts[cur_a];
 
@@ -2007,7 +2410,7 @@ static void ggml_compute_forward_mul_mat_id(
             continue;
         }
 
-        const char * src0_cur = (const char *) src0->data + cur_a * nb02;
+        const char * src0_cur = src0_data + cur_a * nb02;
         const void * wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
         const size_t row_size = ggml_row_size(vec_dot_type, ne10);
 
@@ -3803,6 +4206,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
             if (ggml_thread_cpumask_is_valid(threadpool->workers[ith].cpumask)) {
                 ggml_thread_apply_affinity(threadpool->workers[ith].cpumask);
             }
+            ggml_numa_replica_init_omp(ith, n_threads, cgraph);
             ggml_graph_compute_thread(&threadpool->workers[ith]);
         }
     } else {
