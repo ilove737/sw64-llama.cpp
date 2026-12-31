@@ -3963,6 +3963,68 @@ static void ggml_compute_forward_sigmoid_scale_f32(
     }
 }
 
+// Fused ADD + SOFTPLUS + MUL (same shape, contiguous F32).
+static void ggml_compute_forward_add_softplus_mul_f32(
+        const struct ggml_compute_params * params,
+        const struct ggml_tensor * add,
+        struct ggml_tensor * mul,
+        const struct ggml_tensor * other) {
+    const int64_t n = ggml_nelements(mul);
+    const int64_t block = 16;
+    const int64_t nblocks = (n + block - 1) / block;
+    const int64_t per = (nblocks + params->nth - 1) / params->nth;
+    const int64_t k0 = MIN(n, (int64_t) per * params->ith * block);
+    const int64_t k1 = MIN(n, k0 + per * block);
+    if (k0 >= k1) {
+        return;
+    }
+    const float * a = (const float *) add->src[0]->data;
+    const float * b = (const float *) add->src[1]->data;
+    const float * w = (const float *) other->data;
+    float * y = (float *) mul->data;
+    for (int64_t i = k0; i < k1; ++i) {
+        const float t = a[i] + b[i];
+        const float u = (t > 20.0f) ? t : log1pf(expf(t));
+        y[i] = w[i] * u;
+    }
+}
+
+// Fused SIGMOID(gate) * other + add_other (gate broadcast over ne0).
+static void ggml_compute_forward_sigmoid_mul_add_bcast_f32(
+        const struct ggml_compute_params * params,
+        const struct ggml_tensor * unary,
+        struct ggml_tensor * add,
+        const struct ggml_tensor * other,
+        const struct ggml_tensor * add_other) {
+    const int64_t ne0 = add->ne[0];
+    const int64_t n = ggml_nelements(add);
+    const int64_t gn = ggml_nelements(unary->src[0]);
+    const int64_t block = 16;
+    const int64_t nblocks = (n + block - 1) / block;
+    const int64_t per = (nblocks + params->nth - 1) / params->nth;
+    const int64_t k0 = MIN(n, (int64_t) per * params->ith * block);
+    const int64_t k1 = MIN(n, k0 + per * block);
+    if (k0 >= k1) {
+        return;
+    }
+    const float * gx = (const float *) unary->src[0]->data;
+    const float * ox = (const float *) other->data;
+    const float * ax = (const float *) add_other->data;
+    float * y = (float *) add->data;
+    int64_t pos = k0;
+    while (pos < k1) {
+        const int64_t row = pos / ne0;
+        const int64_t col = pos - row * ne0;
+        const int64_t len = MIN(k1 - pos, ne0 - col);
+        const float g = gx[row % gn];
+        const float u = 1.0f / (1.0f + expf(-g));
+        for (int64_t j = 0; j < len; ++j) {
+            y[pos + j] = ax[pos + j] + ox[pos + j] * u;
+        }
+        pos += len;
+    }
+}
+
 // Try to fuse the current node with subsequent nodes for better performance.
 // Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied.
 static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_init(), read-only afterwards
@@ -3996,6 +4058,29 @@ static int ggml_cpu_try_fuse_ops(
                             ggml_are_same_shape(node, next)) {
                         ggml_compute_forward_unary_mul_same_f32(params, node, next, other, uop);
                         return 1;
+                    }
+                }
+            }
+            if (uop == GGML_UNARY_OP_SIGMOID && node_n + 2 < cgraph->n_nodes) {
+                struct ggml_tensor * mul = cgraph->nodes[node_n + 1];
+                struct ggml_tensor * add = cgraph->nodes[node_n + 2];
+                if (mul->op == GGML_OP_MUL && (mul->src[0] == node || mul->src[1] == node) &&
+                        ggml_node_has_n_uses(cgraph, node_n, 1) &&
+                        node->ne[0] == 1 && node->ne[2] == 1 && node->ne[3] == 1 &&
+                        mul->type == GGML_TYPE_F32 && ggml_is_contiguous(mul) &&
+                        add->op == GGML_OP_ADD && add->type == GGML_TYPE_F32 &&
+                        ggml_is_contiguous(add) && (add->src[0] == mul || add->src[1] == mul) &&
+                        ggml_node_has_n_uses(cgraph, node_n + 1, 1)) {
+                    struct ggml_tensor * other = (mul->src[0] == node) ? mul->src[1] : mul->src[0];
+                    struct ggml_tensor * add_other = (add->src[0] == mul) ? add->src[1] : add->src[0];
+                    if (other && other != node && other->type == GGML_TYPE_F32 &&
+                            ggml_is_contiguous(other) && ggml_are_same_shape(other, mul) &&
+                            ggml_are_same_shape(mul, add) &&
+                            add_other && add_other->type == GGML_TYPE_F32 &&
+                            ggml_is_contiguous(add_other) && ggml_are_same_shape(add_other, add) &&
+                            node->ne[1] == mul->ne[1]) {
+                        ggml_compute_forward_sigmoid_mul_add_bcast_f32(params, node, add, other, add_other);
+                        return 2;
                     }
                 }
             }
@@ -4072,6 +4157,31 @@ static int ggml_cpu_try_fuse_ops(
     }
 
     if (node->op == GGML_OP_ADD) {
+        if (node_n + 2 < cgraph->n_nodes && node->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(node) && node->src[0] && node->src[1] &&
+                node->src[0]->type == GGML_TYPE_F32 && node->src[1]->type == GGML_TYPE_F32 &&
+                ggml_are_same_shape(node->src[0], node) &&
+                ggml_are_same_shape(node->src[1], node) &&
+                (ggml_is_contiguous(node->src[0]) || (ggml_nrows(node->src[0]) == 1 && node->src[0]->nb[0] == sizeof(float))) &&
+                (ggml_is_contiguous(node->src[1]) || (ggml_nrows(node->src[1]) == 1 && node->src[1]->nb[0] == sizeof(float)))) {
+            struct ggml_tensor * unary = cgraph->nodes[node_n + 1];
+            struct ggml_tensor * mul = cgraph->nodes[node_n + 2];
+            if (unary->op == GGML_OP_UNARY && ggml_get_unary_op(unary) == GGML_UNARY_OP_SOFTPLUS &&
+                    unary->type == GGML_TYPE_F32 && ggml_is_contiguous(unary) &&
+                    unary->src[0] == node && ggml_are_same_shape(unary, node) &&
+                    ggml_node_has_n_uses(cgraph, node_n, 1) &&
+                    ggml_node_has_n_uses(cgraph, node_n + 1, 1) &&
+                    mul->op == GGML_OP_MUL && mul->type == GGML_TYPE_F32 &&
+                    ggml_is_contiguous(mul) && (mul->src[0] == unary || mul->src[1] == unary) &&
+                    ggml_are_same_shape(mul, unary)) {
+                struct ggml_tensor * other = (mul->src[0] == unary) ? mul->src[1] : mul->src[0];
+                if (other && other != unary && other->type == GGML_TYPE_F32 &&
+                        ggml_is_contiguous(other) && ggml_are_same_shape(other, mul)) {
+                    ggml_compute_forward_add_softplus_mul_f32(params, node, mul, other);
+                    return 2;
+                }
+            }
+        }
         if (node->type == GGML_TYPE_F32 && ggml_is_contiguous(node) &&
                 node->src[0] && node->src[1] &&
                 node->src[0]->type == GGML_TYPE_F32 && node->src[1]->type == GGML_TYPE_F32 &&
