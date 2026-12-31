@@ -588,6 +588,89 @@ struct ggml_state {
 
 static struct ggml_state g_state = {0};
 
+/* ==== sw64-numa-replica: optional per-thread barrier profiler ====
+ * Enabled only when GGML_BPROF_FILE is set (otherwise zero work beyond a NULL check).
+ * Records per-thread enter/exit CLOCK_MONOTONIC timestamps per barrier call to a raw
+ * binary file at process exit. GGML_BPROF_MAXB overrides slots per thread (default 40000).
+ * File: magic[2] u32 ("GBPR",1), u32 nth, u64 maxb, u64 enter[nth*maxb], u64 exit[nth*maxb].
+ */
+static char     g_bprof_path[512];
+static uint64_t * g_bprof_enter = NULL;
+static uint64_t * g_bprof_exit  = NULL;
+static uint64_t g_bprof_maxb = 0;
+static int      g_bprof_nth = 0;
+static int      g_bprof_overflow = 0;
+static _Thread_local uint64_t g_bprof_seq_tls = 0;
+
+static inline uint64_t ggml_bprof_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t) ts.tv_sec * 1000000000ull + (uint64_t) ts.tv_nsec;
+}
+
+static void ggml_bprof_dump(void) {
+    if (!g_bprof_path[0]) {
+        return;
+    }
+    FILE * f = fopen(g_bprof_path, "wb");
+    if (!f) {
+        return;
+    }
+    uint32_t hdr[2] = { 0x47504252u, 1u };
+    uint32_t nth = (uint32_t) g_bprof_nth;
+    uint64_t maxb = g_bprof_maxb;
+    fwrite(hdr, sizeof(hdr), 1, f);
+    fwrite(&nth, sizeof(nth), 1, f);
+    fwrite(&maxb, sizeof(maxb), 1, f);
+    if (nth > 0 && maxb > 0 && g_bprof_enter && g_bprof_exit) {
+        fwrite(g_bprof_enter, sizeof(uint64_t), (size_t) nth * maxb, f);
+        fwrite(g_bprof_exit,  sizeof(uint64_t), (size_t) nth * maxb, f);
+    }
+    fclose(f);
+    fprintf(stderr, "[bprof] wrote %s nth=%u maxb=%llu overflow=%d\n",
+            g_bprof_path, nth, (unsigned long long) maxb, g_bprof_overflow);
+}
+
+__attribute__((constructor))
+static void ggml_bprof_init(void) {
+    const char * p = getenv("GGML_BPROF_FILE");
+    if (!p || !*p) {
+        return;
+    }
+    const char * m = getenv("GGML_BPROF_MAXB");
+    uint64_t maxb = m ? strtoull(m, NULL, 10) : 40000;
+    if (maxb == 0) {
+        maxb = 40000;
+    }
+    g_bprof_enter = (uint64_t *) calloc((size_t) 128 * maxb, sizeof(uint64_t));
+    g_bprof_exit  = (uint64_t *) calloc((size_t) 128 * maxb, sizeof(uint64_t));
+    if (!g_bprof_enter || !g_bprof_exit) {
+        free(g_bprof_enter);
+        free(g_bprof_exit);
+        g_bprof_enter = g_bprof_exit = NULL;
+        return;
+    }
+    snprintf(g_bprof_path, sizeof(g_bprof_path), "%s", p);
+    g_bprof_maxb = maxb;
+    atexit(ggml_bprof_dump);
+}
+
+static inline void ggml_bprof_record(int ith, int nth, uint64_t seq, uint64_t t0, uint64_t t1) {
+    if (!g_bprof_enter || ith < 0 || ith >= 128) {
+        return;
+    }
+    if (g_bprof_nth == 0) {
+        g_bprof_nth = nth;
+    }
+    if (seq < g_bprof_maxb) {
+        size_t idx = (size_t) ith * g_bprof_maxb + seq;
+        g_bprof_enter[idx] = t0;
+        g_bprof_exit[idx]  = t1;
+    } else {
+        g_bprof_overflow = 1;
+    }
+}
+
 void ggml_barrier(struct ggml_threadpool * tp) {
     int n_threads = atomic_load_explicit(&tp->n_graph, memory_order_relaxed) & GGML_THREADPOOL_N_THREADS_MASK;
     if (n_threads == 1) {
@@ -606,6 +689,13 @@ void ggml_barrier(struct ggml_threadpool * tp) {
         static long long gb_seq[128];
         int ith_ = omp_get_thread_num();
         int ng_  = n_threads / 8;
+        uint64_t bprof_t0 = 0;
+        uint64_t bprof_seq = 0;
+        const int bprof_on = (g_bprof_enter != NULL);
+        if (bprof_on) {
+            bprof_t0  = ggml_bprof_now();
+            bprof_seq = g_bprof_seq_tls++;
+        }
         if (n_threads % 8 == 0 && n_threads >= 8 && n_threads <= 128) {
             long long s_ = ++gb_seq[ith_];
             int g_ = ith_ >> 3, l_ = ith_ & 7;
@@ -635,6 +725,10 @@ void ggml_barrier(struct ggml_threadpool * tp) {
             }
         } else {
             #pragma omp barrier
+        }
+        if (bprof_on) {
+            uint64_t bprof_t1 = ggml_bprof_now();
+            ggml_bprof_record(ith_, n_threads, bprof_seq, bprof_t0, bprof_t1);
         }
     }
 #else
