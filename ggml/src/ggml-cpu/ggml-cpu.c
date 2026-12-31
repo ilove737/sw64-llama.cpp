@@ -3859,6 +3859,110 @@ static void ggml_compute_forward_add_chain_f32(
     }
 }
 
+// Fused UNARY(SILU/SOFTPLUS/SIGMOID) + MUL for same-shape contiguous F32 tensors.
+static void ggml_compute_forward_unary_mul_same_f32(
+        const struct ggml_compute_params * params,
+        const struct ggml_tensor * unary,
+        struct ggml_tensor * mul,
+        const struct ggml_tensor * other,
+        enum ggml_unary_op uop) {
+    const int64_t n = ggml_nelements(mul);
+    const int64_t block = 16;
+    const int64_t nblocks = (n + block - 1) / block;
+    const int64_t per = (nblocks + params->nth - 1) / params->nth;
+    const int64_t k0 = MIN(n, (int64_t) per * params->ith * block);
+    const int64_t k1 = MIN(n, k0 + per * block);
+    if (k0 >= k1) {
+        return;
+    }
+    const float * ux = (const float *) unary->src[0]->data;
+    const float * ox = (const float *) other->data;
+    float * y = (float *) mul->data;
+    if (uop == GGML_UNARY_OP_SILU) {
+        float tmp[64];
+        int64_t pos = k0;
+        while (pos < k1) {
+            const int len = (int) MIN((int64_t) 64, k1 - pos);
+            ggml_vec_silu_f32(len, tmp, ux + pos);
+            for (int j = 0; j < len; ++j) {
+                y[pos + j] = ox[pos + j] * tmp[j];
+            }
+            pos += len;
+        }
+    } else if (uop == GGML_UNARY_OP_SOFTPLUS) {
+        for (int64_t i = k0; i < k1; ++i) {
+            const float x = ux[i];
+            const float u = (x > 20.0f) ? x : log1pf(expf(x));
+            y[i] = ox[i] * u;
+        }
+    } else { // SIGMOID
+        for (int64_t i = k0; i < k1; ++i) {
+            const float x = ux[i];
+            const float u = 1.0f / (1.0f + expf(-x));
+            y[i] = ox[i] * u;
+        }
+    }
+}
+
+// Fused SIGMOID(gate) * other where gate is [1, rows, 1, 1] (broadcast over ne0).
+static void ggml_compute_forward_sigmoid_mul_bcast_f32(
+        const struct ggml_compute_params * params,
+        const struct ggml_tensor * unary,
+        struct ggml_tensor * mul,
+        const struct ggml_tensor * other) {
+    const int64_t ne0 = mul->ne[0];
+    const int64_t n = ggml_nelements(mul);
+    const int64_t gn = ggml_nelements(unary);
+    const int64_t block = 16;
+    const int64_t nblocks = (n + block - 1) / block;
+    const int64_t per = (nblocks + params->nth - 1) / params->nth;
+    const int64_t k0 = MIN(n, (int64_t) per * params->ith * block);
+    const int64_t k1 = MIN(n, k0 + per * block);
+    if (k0 >= k1) {
+        return;
+    }
+    const float * gx = (const float *) unary->src[0]->data;
+    const float * ox = (const float *) other->data;
+    float * y = (float *) mul->data;
+    int64_t pos = k0;
+    while (pos < k1) {
+        const int64_t row = pos / ne0;
+        const int64_t col = pos - row * ne0;
+        const int64_t len = MIN(k1 - pos, ne0 - col);
+        const float g = gx[row % gn];
+        const float u = 1.0f / (1.0f + expf(-g));
+        for (int64_t j = 0; j < len; ++j) {
+            y[pos + j] = ox[pos + j] * u;
+        }
+        pos += len;
+    }
+}
+
+// Fused SIGMOID + SCALE (bias == 0) for same-shape contiguous F32 tensors.
+static void ggml_compute_forward_sigmoid_scale_f32(
+        const struct ggml_compute_params * params,
+        const struct ggml_tensor * unary,
+        struct ggml_tensor * scale_node) {
+    const int64_t n = ggml_nelements(scale_node);
+    const int64_t block = 16;
+    const int64_t nblocks = (n + block - 1) / block;
+    const int64_t per = (nblocks + params->nth - 1) / params->nth;
+    const int64_t k0 = MIN(n, (int64_t) per * params->ith * block);
+    const int64_t k1 = MIN(n, k0 + per * block);
+    if (k0 >= k1) {
+        return;
+    }
+    float s;
+    memcpy(&s, scale_node->op_params, sizeof(float));
+    const float * ux = (const float *) unary->src[0]->data;
+    float * y = (float *) scale_node->data;
+    for (int64_t i = k0; i < k1; ++i) {
+        const float x = ux[i];
+        const float u = 1.0f / (1.0f + expf(-x));
+        y[i] = u * s;
+    }
+}
+
 // Try to fuse the current node with subsequent nodes for better performance.
 // Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied.
 static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_init(), read-only afterwards
@@ -3874,6 +3978,57 @@ static int ggml_cpu_try_fuse_ops(
     }
 
     struct ggml_tensor * node = cgraph->nodes[node_n];
+
+    if (node->op == GGML_OP_UNARY && node->type == GGML_TYPE_F32 && node->src[0] &&
+            node->src[0]->type == GGML_TYPE_F32 &&
+            ggml_is_contiguous(node->src[0]) && ggml_is_contiguous(node) &&
+            node_n + 1 < cgraph->n_nodes) {
+        const enum ggml_unary_op uop = ggml_get_unary_op(node);
+        if (uop == GGML_UNARY_OP_SILU || uop == GGML_UNARY_OP_SOFTPLUS || uop == GGML_UNARY_OP_SIGMOID) {
+            struct ggml_tensor * next = cgraph->nodes[node_n + 1];
+            if (next->op == GGML_OP_MUL) {
+                const enum ggml_op fuse_um[] = { GGML_OP_UNARY, GGML_OP_MUL };
+                if (ggml_can_fuse(cgraph, node_n, fuse_um, 2)) {
+                    struct ggml_tensor * other = (next->src[0] == node) ? next->src[1] : next->src[0];
+                    if (other && other != node && other->type == GGML_TYPE_F32 &&
+                            ggml_is_contiguous(other) && next->type == GGML_TYPE_F32 &&
+                            ggml_is_contiguous(next) && ggml_are_same_shape(other, next) &&
+                            ggml_are_same_shape(node, next)) {
+                        ggml_compute_forward_unary_mul_same_f32(params, node, next, other, uop);
+                        return 1;
+                    }
+                }
+            }
+            if (uop == GGML_UNARY_OP_SIGMOID && next->op == GGML_OP_MUL &&
+                    (next->src[0] == node || next->src[1] == node) &&
+                    ggml_node_has_n_uses(cgraph, node_n, 1) &&
+                    node->ne[0] == 1 && node->ne[2] == 1 && node->ne[3] == 1 &&
+                    next->type == GGML_TYPE_F32 && ggml_is_contiguous(next)) {
+                struct ggml_tensor * other = (next->src[0] == node) ? next->src[1] : next->src[0];
+                if (other && other != node && other->type == GGML_TYPE_F32 &&
+                        ggml_is_contiguous(other) && ggml_are_same_shape(other, next) &&
+                        node->ne[1] == next->ne[1]) {
+                    ggml_compute_forward_sigmoid_mul_bcast_f32(params, node, next, other);
+                    return 1;
+                }
+            }
+            if (uop == GGML_UNARY_OP_SIGMOID) {
+                const enum ggml_op fuse_us[] = { GGML_OP_UNARY, GGML_OP_SCALE };
+                if (ggml_can_fuse(cgraph, node_n, fuse_us, 2)) {
+                    struct ggml_tensor * scale_node = cgraph->nodes[node_n + 1];
+                    if (scale_node->type == GGML_TYPE_F32 && scale_node->src[0] == node &&
+                            ggml_is_contiguous(scale_node) && ggml_are_same_shape(scale_node, node)) {
+                        float b = 1.0f;
+                        memcpy(&b, (const float *) scale_node->op_params + 1, sizeof(float));
+                        if (b == 0.0f) {
+                            ggml_compute_forward_sigmoid_scale_f32(params, node, scale_node);
+                            return 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     if (node->op == GGML_OP_GATED_DELTA_NET && node->src[0] &&
             node->src[0]->type == GGML_TYPE_F32 && node->src[2] &&
